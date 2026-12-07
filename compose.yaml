@@ -1,0 +1,47 @@
+name: configtwin-dev
+
+services:
+  health:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${CONFIGTWIN_VERSION:-dev}
+    image: configtwin/health:dev
+    restart: unless-stopped
+
+    environment:
+      LISTEN_ADDR: "0.0.0.0:8080"
+      DATA_DIR: "/var/lib/configtwin"
+      SHUTDOWN_TIMEOUT: "10s"
+
+    # The service is unauthenticated. Publish on loopback only; never use
+    # "8080:8080", which would expose it on every host interface.
+    ports:
+      - "127.0.0.1:${CONFIGTWIN_PORT:-8080}:8080"
+
+    volumes:
+      - configtwin-data:/var/lib/configtwin
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    cpus: 0.50
+    stop_grace_period: 15s
+
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthsvc", "-healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  configtwin-data:
+    name: configtwin-dev-data

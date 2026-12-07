@@ -1,0 +1,24 @@
+.git
+.gitignore
+.dockerignore
+
+# Runtime state must never enter the image.
+data
+bin
+dist
+*.exe
+*.log
+*.out
+
+# Local secrets and environment overrides.
+.env
+.env.*
+!.env.example
+
+# Development and documentation material is not needed in the image.
+compose*.yaml
+deploy
+docs
+scripts
+test
+*.md

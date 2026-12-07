@@ -1,0 +1,69 @@
+name: configtwin-prod
+
+# Production deployment template. Copy this file, set the variables from
+# deploy/production/.env.example, and review every value before use.
+#
+# This template does not modify or provision infrastructure.
+# It intentionally publishes no host ports: the health service is
+# unauthenticated and must only be reached by a trusted reverse proxy on the
+# private backend network.
+
+services:
+  health:
+    image: "${CONFIGTWIN_IMAGE:?CONFIGTWIN_IMAGE must be a digest-pinned image reference}"
+    restart: unless-stopped
+
+    # The Dockerfile already uses this user; repeat it so deployments cannot
+    # accidentally run as root through an override.
+    user: "65532:65532"
+
+    environment:
+      LISTEN_ADDR: "0.0.0.0:8080"
+      DATA_DIR: "/var/lib/configtwin"
+      SHUTDOWN_TIMEOUT: "15s"
+
+    volumes:
+      - type: volume
+        source: configtwin-data
+        target: /var/lib/configtwin
+
+    # No `ports` section by design. Do not add one. Attach the TLS-terminating
+    # reverse proxy to the `backend` network and route to health:8080.
+
+    networks:
+      - backend
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.50
+    stop_grace_period: 20s
+
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthsvc", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  backend:
+    name: "${CONFIGTWIN_NETWORK:-configtwin-backend}"
+    internal: true
+
+volumes:
+  configtwin-data:
+    name: "${CONFIGTWIN_DATA_VOLUME:-configtwin-data}"

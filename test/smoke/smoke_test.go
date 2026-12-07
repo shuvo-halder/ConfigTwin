@@ -1,0 +1,276 @@
+//go:build smoke
+
+// Package smoke contains a local end-to-end test for the built health service.
+// It does not require Docker: run it with:
+//
+//	go test -tags=smoke -count=1 ./test/smoke
+package smoke
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const readyTimeout = 15 * time.Second
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestLocalHealthService(t *testing.T) {
+	root := moduleRoot(t)
+	binary := filepath.Join(t.TempDir(), "healthsvc")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+
+	build := exec.Command("go", "build", "-trimpath", "-o", binary, "./cmd/healthsvc")
+	build.Dir = root
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, output)
+	}
+
+	port := freePort(t)
+	addr := "127.0.0.1:" + port
+	baseURL := "http://" + addr
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	first, firstLogs := startService(t, binary, addr, dataDir)
+	defer stopService(first)
+
+	ready := waitReady(t, client, baseURL, firstLogs)
+	instanceID, ok := ready["instance_id"].(string)
+	if !ok || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(instanceID) {
+		t.Fatalf("unexpected instance_id = %v", ready["instance_id"])
+	}
+
+	status, headers, health := getJSON(t, client, baseURL+"/healthz")
+	if status != http.StatusOK {
+		t.Fatalf("/healthz status = %d, want 200\nlogs:\n%s", status, firstLogs)
+	}
+	if !strings.HasPrefix(headers.Get("Content-Type"), "application/json") {
+		t.Errorf("/healthz Content-Type = %q", headers.Get("Content-Type"))
+	}
+	if health["status"] != "ok" {
+		t.Errorf("/healthz status field = %v", health["status"])
+	}
+
+	assertNotFound(t, client, baseURL+"/metrics")
+	assertMethodNotAllowed(t, client, baseURL+"/healthz")
+	assertBinaryHealthcheck(t, binary, addr, dataDir)
+
+	// The unauthenticated endpoints must work without credentials. They are
+	// kept private by binding to loopback / Docker private networks instead.
+	stopService(first)
+
+	second, secondLogs := startService(t, binary, addr, dataDir)
+	defer stopService(second)
+
+	restarted := waitReady(t, client, baseURL, secondLogs)
+	if restarted["instance_id"] != instanceID {
+		t.Fatalf("instance id did not persist across restart: %v != %s", restarted["instance_id"], instanceID)
+	}
+
+	// Readiness must fail when persistent storage disappears.
+	if err := os.RemoveAll(dataDir); err != nil {
+		t.Logf("could not remove data directory for readiness-failure check: %v", err)
+	} else {
+		status, _, payload := getJSON(t, client, baseURL+"/readyz")
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("/readyz after storage removal status = %d, want 503 (payload %v)\nlogs:\n%s", status, payload, secondLogs)
+		}
+		encoded, _ := json.Marshal(payload)
+		if strings.Contains(string(encoded), dataDir) {
+			t.Fatalf("/readyz leaked storage path: %s", encoded)
+		}
+	}
+}
+
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("could not find go.mod above %q", dir)
+		}
+		dir = parent
+	}
+}
+
+func freePort(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func serviceEnv(addr, dataDir string) []string {
+	environ := make(map[string]string, len(os.Environ())+3)
+	for _, entry := range os.Environ() {
+		key, value, found := strings.Cut(entry, "=")
+		if found {
+			environ[key] = value
+		}
+	}
+	for key, value := range map[string]string{
+		"LISTEN_ADDR":      addr,
+		"DATA_DIR":         dataDir,
+		"SHUTDOWN_TIMEOUT": "5s",
+	} {
+		environ[key] = value
+	}
+
+	result := make([]string, 0, len(environ))
+	for key, value := range environ {
+		result = append(result, key+"="+value)
+	}
+	return result
+}
+
+func startService(t *testing.T, binary, addr, dataDir string) (*exec.Cmd, *syncBuffer) {
+	t.Helper()
+	logs := &syncBuffer{}
+	cmd := exec.Command(binary)
+	cmd.Env = serviceEnv(addr, dataDir)
+	cmd.Stdout = logs
+	cmd.Stderr = logs
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start service: %v", err)
+	}
+	return cmd, logs
+}
+
+func stopService(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+}
+
+func waitReady(t *testing.T, client *http.Client, baseURL string, logs *syncBuffer) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(readyTimeout)
+	var lastErr error
+
+	for time.Now().Before(deadline) {
+		response, err := client.Get(baseURL + "/readyz")
+		if err != nil {
+			lastErr = err
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		response.Body.Close()
+
+		if response.StatusCode == http.StatusOK {
+			var payload map[string]any
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Fatalf("ready response is not JSON: %v\n%s", err, body)
+			}
+			return payload
+		}
+		lastErr = fmt.Errorf("status %d: %s", response.StatusCode, body)
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	t.Fatalf("service was not ready within %s: %v\nlogs:\n%s", readyTimeout, lastErr, logs.String())
+	return nil
+}
+
+func getJSON(t *testing.T, client *http.Client, url string) (int, http.Header, map[string]any) {
+	t.Helper()
+	response, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if err != nil {
+		t.Fatalf("read %s: %v", url, err)
+	}
+
+	var payload map[string]any
+	if strings.HasPrefix(response.Header.Get("Content-Type"), "application/json") {
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode %s: %v\n%s", url, err, body)
+		}
+	}
+	return response.StatusCode, response.Header, payload
+}
+
+func assertNotFound(t *testing.T, client *http.Client, url string) {
+	t.Helper()
+	status, _, _ := getJSON(t, client, url)
+	if status != http.StatusNotFound {
+		t.Fatalf("GET %s status = %d, want 404", url, status)
+	}
+}
+
+func assertMethodNotAllowed(t *testing.T, client *http.Client, url string) {
+	t.Helper()
+	response, err := client.Post(url, "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST %s status = %d, want 405", url, response.StatusCode)
+	}
+	if allow := response.Header.Get("Allow"); !strings.Contains(allow, http.MethodGet) {
+		t.Errorf("POST %s Allow = %q, want GET", url, allow)
+	}
+}
+
+func assertBinaryHealthcheck(t *testing.T, binary, addr, dataDir string) {
+	t.Helper()
+	cmd := exec.Command(binary, "-healthcheck")
+	cmd.Env = serviceEnv(addr, dataDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("binary -healthcheck failed: %v\n%s", err, output)
+	}
+}
