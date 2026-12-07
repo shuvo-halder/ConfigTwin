@@ -1,5 +1,5 @@
 #!/usr/bin/env pwsh
-# Local verification for Phase 00. Requires Go; Docker is optional and not used.
+# Local verification for Phase 01. Requires Go; Docker is optional and not used.
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -30,4 +30,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "smoke test failed"
 }
 
-Write-Host "All local Phase 00 checks passed."
+Write-Host "All local Phase 01 checks passed."

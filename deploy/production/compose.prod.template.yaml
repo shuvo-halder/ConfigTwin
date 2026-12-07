@@ -4,9 +4,9 @@ name: configtwin-prod
 # deploy/production/.env.example, and review every value before use.
 #
 # This template does not modify or provision infrastructure.
-# It intentionally publishes no host ports: the health service is
-# unauthenticated and must only be reached by a trusted reverse proxy on the
-# private backend network.
+# It intentionally publishes no host ports: health endpoints are
+# unauthenticated and login has no rate limiting yet, so the service must only
+# be reached by a trusted reverse proxy on the private backend network.
 
 services:
   health:
@@ -21,6 +21,9 @@ services:
       LISTEN_ADDR: "0.0.0.0:8080"
       DATA_DIR: "/var/lib/configtwin"
       SHUTDOWN_TIMEOUT: "15s"
+      # The browser-facing request must be HTTPS (terminated by the trusted
+      # reverse proxy in front of this private service).
+      SESSION_COOKIE_SECURE: "true"
 
     volumes:
       - type: volume

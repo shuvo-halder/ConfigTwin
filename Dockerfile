@@ -5,7 +5,7 @@ WORKDIR /src
 
 ENV CGO_ENABLED=0
 
-COPY go.mod ./
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
@@ -18,7 +18,7 @@ FROM alpine:3.22
 ARG VERSION=dev
 
 LABEL org.opencontainers.image.title="configtwin-health" \
-      org.opencontainers.image.description="Minimal ConfigTwin health-check service" \
+      org.opencontainers.image.description="ConfigTwin backend service with health probes, authentication, and sessions" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.base.name="alpine:3.22"
 

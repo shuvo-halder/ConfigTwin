@@ -9,6 +9,9 @@ coverage.*
 # Runtime data (kept locally, never committed)
 data/*
 !data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
 
 # Local environment and secrets
 .env

@@ -6,6 +6,9 @@
 data
 bin
 dist
+*.db
+*.db-wal
+*.db-shm
 *.exe
 *.log
 *.out

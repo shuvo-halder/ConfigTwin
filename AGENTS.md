@@ -2,17 +2,19 @@
 
 ## Current state
 
-The repository is at **Phase 00 — Deployment Foundation** only. It contains a
-minimal health-check Go service, a container image, a development Compose
-configuration, production deployment templates, persistent storage, and local
-smoke tests. Do not implement future phases without an explicit instruction and
-an updated roadmap.
+The repository is at **Phase 01 — Core Backend Foundation** only. It contains
+the Phase 00 health-check deployment foundation plus embedded SQLite migrations,
+environment configuration, HTTP routing, CLI-only initial administrator
+creation, password authentication, and database-backed sessions. It does not
+implement product features. Do not implement later phases without an explicit
+instruction and an updated roadmap.
 
 ## Commands
 
 | Task | Command |
 |------|---------|
 | Run locally | `go run ./cmd/healthsvc` |
+| Create initial admin | `go run ./cmd/healthsvc -create-admin` (email then password on stdin) |
 | Unit tests | `go test ./... -count=1` |
 | Smoke test | `go test -tags=smoke -count=1 ./test/smoke` |
 | Vet | `go vet ./...` |
@@ -21,13 +23,17 @@ an updated roadmap.
 | Development containers | `docker compose up --build` |
 
 Defaults: `LISTEN_ADDR=127.0.0.1:8080`, `DATA_DIR=./data`,
-`SHUTDOWN_TIMEOUT=10s`.
+`DB_PATH=./data/configtwin.db`, `SHUTDOWN_TIMEOUT=10s`,
+`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`.
 
 ## Layout
 
 - `cmd/healthsvc` — process wiring, flags, graceful shutdown, healthcheck mode.
 - `internal/config` — environment parsing and validation.
+- `internal/database` — SQLite connection, embedded migrations, checksums.
 - `internal/health` — HTTP handlers and response/security headers.
+- `internal/auth` — password hashing, initial admin, users, sessions.
+- `internal/httpapi` — top-level routing, JSON API, cookie/CSRF controls.
 - `internal/storage` — data-directory probe and persistent instance ID.
 - `test/smoke` — end-to-end binary test behind the `smoke` build tag.
 - `test/deploy` — static tests for private-by-default deployment invariants.
@@ -52,13 +58,21 @@ own review and tests:
    add Docker socket mounts.
 6. Health responses must not leak storage paths or internal error details.
 7. The data volume is the only writable path in containers.
+8. Initial administrator creation is CLI-only, permitted only while the users
+   table is empty, reads the password from stdin, and never logs or echoes it.
+9. Passwords use salted PBKDF2-HMAC-SHA256; only session-token hashes are
+   persisted. Never return password hashes or raw session tokens to clients.
+10. Session cookies stay `HttpOnly`, `SameSite=Lax`, and `Secure` by default.
+    Only loopback development may set `SESSION_COOKIE_SECURE=false`.
+11. Credential failures must return one generic response for unknown accounts,
+    wrong passwords, and malformed emails.
 
 ## Change discipline
 
 - Inspect existing code before editing; preserve working behavior.
 - Keep changes small and covered by tests.
-- Do not add dependencies without need; the service uses only the standard
-  library.
+- Do not add dependencies without need. The only external module is the
+  pure-Go SQLite driver `modernc.org/sqlite`.
 - Run `go vet`, unit tests, and the smoke test before reporting completion.
 - Update `docs/PROGRESS.md` with actual commands, results, changed files,
   acceptance criteria status, and unresolved issues.
@@ -78,3 +92,15 @@ own review and tests:
 - Production templates are present, private by default, secret-free, and
   clearly marked as templates.
 - `docs/PROGRESS.md` is accurate and complete.
+
+## Phase 01 definition of done
+
+- Embedded migrations create `users` and `sessions` idempotently and safely.
+- A single administrator can be bootstrapped only while no user exists.
+- Login, session lookup, and logout work with hashed server-side sessions.
+- Passwords and session tokens are never stored or returned in plaintext.
+- Session expiry, revocation, cookie attributes, and CSRF origin checks are
+  covered by tests.
+- Health/readiness behavior is preserved; readiness also checks the database.
+- Unit tests, vet, and the local smoke test pass.
+- `docs/PROGRESS.md` records actual results and unresolved issues.

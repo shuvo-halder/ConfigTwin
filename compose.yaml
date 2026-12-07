@@ -14,9 +14,13 @@ services:
       LISTEN_ADDR: "0.0.0.0:8080"
       DATA_DIR: "/var/lib/configtwin"
       SHUTDOWN_TIMEOUT: "10s"
+      # Development is served over plain HTTP on loopback. Production templates
+      # keep the secure-cookie default (true).
+      SESSION_COOKIE_SECURE: "false"
 
-    # The service is unauthenticated. Publish on loopback only; never use
-    # "8080:8080", which would expose it on every host interface.
+    # Health endpoints are unauthenticated, and the auth API has no rate
+    # limiting yet. Publish on loopback only; never use "8080:8080", which
+    # would expose the service on every host interface.
     ports:
       - "127.0.0.1:${CONFIGTWIN_PORT:-8080}:8080"
 

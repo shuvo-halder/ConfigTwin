@@ -57,6 +57,7 @@ func TestProductionTemplateIsPrivateAndHardened(t *testing.T) {
 		"read_only: true",
 		"no-new-privileges:true",
 		"cap_drop:",
+		`SESSION_COOKIE_SECURE: "true"`,
 	} {
 		if !strings.Contains(content, required) {
 			t.Errorf("production template is missing %q", required)
@@ -73,6 +74,17 @@ func TestProductionEnvironmentExampleHasNoCredentials(t *testing.T) {
 	for _, forbidden := range []string{"PASSWORD=", "TOKEN=", "SECRET=", "PRIVATE KEY"} {
 		if strings.Contains(strings.ToUpper(content), forbidden) {
 			t.Errorf("production environment example must not define %q", forbidden)
+		}
+	}
+}
+
+func TestMigrationsDoNotSeedDefaultAccounts(t *testing.T) {
+	content := repoFile(t, filepath.Join("internal", "database", "migrations", "0001_initial.sql"))
+	upper := strings.ToUpper(content)
+
+	for _, forbidden := range []string{"INSERT INTO USERS", "DEFAULT PASSWORD", "DEFAULT ADMIN"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("initial migration must not contain %q", forbidden)
 		}
 	}
 }

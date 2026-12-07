@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +25,12 @@ import (
 	"time"
 )
 
-const readyTimeout = 15 * time.Second
+const (
+	readyTimeout = 15 * time.Second
+
+	adminEmail    = "admin@example.com"
+	adminPassword = "correct horse battery staple"
+)
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -61,7 +67,19 @@ func TestLocalHealthService(t *testing.T) {
 	baseURL := "http://" + addr
 	dataDir := filepath.Join(t.TempDir(), "data")
 
+	createAdmin(t, binary, addr, dataDir)
+	assertDuplicateAdminRejected(t, binary, addr, dataDir)
+	if _, err := os.Stat(filepath.Join(dataDir, "configtwin.db")); err != nil {
+		t.Fatalf("database file was not created: %v", err)
+	}
+
 	client := &http.Client{Timeout: 5 * time.Second}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authClient := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+
 	first, firstLogs := startService(t, binary, addr, dataDir)
 	defer stopService(first)
 
@@ -86,6 +104,28 @@ func TestLocalHealthService(t *testing.T) {
 	assertMethodNotAllowed(t, client, baseURL+"/healthz")
 	assertBinaryHealthcheck(t, binary, addr, dataDir)
 
+	// Authentication must start unauthenticated, accept the bootstrapped
+	// administrator, and keep the session server-side.
+	if status, _, _ := getJSON(t, authClient, baseURL+"/api/v1/auth/session"); status != http.StatusUnauthorized {
+		t.Fatalf("session before login status = %d, want 401", status)
+	}
+
+	status, _, loginBody := postJSON(t, authClient, baseURL+"/api/v1/auth/login", map[string]string{
+		"email":    adminEmail,
+		"password": adminPassword,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("login status = %d, want 200: %s\nlogs:\n%s", status, loginBody, firstLogs)
+	}
+	if strings.Contains(string(loginBody), adminPassword) || strings.Contains(string(loginBody), "token") {
+		t.Fatalf("login response exposes credentials or tokens: %s", loginBody)
+	}
+
+	status, _, sessionBody := getJSON(t, authClient, baseURL+"/api/v1/auth/session")
+	if status != http.StatusOK {
+		t.Fatalf("session after login status = %d, want 200: %v", status, sessionBody)
+	}
+
 	// The unauthenticated endpoints must work without credentials. They are
 	// kept private by binding to loopback / Docker private networks instead.
 	stopService(first)
@@ -96,6 +136,18 @@ func TestLocalHealthService(t *testing.T) {
 	restarted := waitReady(t, client, baseURL, secondLogs)
 	if restarted["instance_id"] != instanceID {
 		t.Fatalf("instance id did not persist across restart: %v != %s", restarted["instance_id"], instanceID)
+	}
+
+	// Sessions are database-backed, so they survive a service restart.
+	if status, _, body := getJSON(t, authClient, baseURL+"/api/v1/auth/session"); status != http.StatusOK {
+		t.Fatalf("session after restart status = %d, want 200: %v\nlogs:\n%s", status, body, secondLogs)
+	}
+
+	if status, _, body := postJSON(t, authClient, baseURL+"/api/v1/auth/logout", nil); status != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204: %s", status, body)
+	}
+	if status, _, _ := getJSON(t, authClient, baseURL+"/api/v1/auth/session"); status != http.StatusUnauthorized {
+		t.Fatalf("session after logout status = %d, want 401", status)
 	}
 
 	// Readiness must fail when persistent storage disappears.
@@ -155,9 +207,10 @@ func serviceEnv(addr, dataDir string) []string {
 		}
 	}
 	for key, value := range map[string]string{
-		"LISTEN_ADDR":      addr,
-		"DATA_DIR":         dataDir,
-		"SHUTDOWN_TIMEOUT": "5s",
+		"LISTEN_ADDR":           addr,
+		"DATA_DIR":              dataDir,
+		"SHUTDOWN_TIMEOUT":      "5s",
+		"SESSION_COOKIE_SECURE": "false",
 	} {
 		environ[key] = value
 	}
@@ -273,4 +326,60 @@ func assertBinaryHealthcheck(t *testing.T, binary, addr, dataDir string) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("binary -healthcheck failed: %v\n%s", err, output)
 	}
+}
+
+func createAdmin(t *testing.T, binary, addr, dataDir string) {
+	t.Helper()
+
+	cmd := exec.Command(binary, "-create-admin")
+	cmd.Env = serviceEnv(addr, dataDir)
+	cmd.Stdin = strings.NewReader(adminEmail + "\n" + adminPassword + "\n")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("binary -create-admin failed: %v\n%s", err, output)
+	}
+	if bytes.Contains(output, []byte(adminPassword)) {
+		t.Fatal("binary -create-admin printed the plaintext password")
+	}
+}
+
+func assertDuplicateAdminRejected(t *testing.T, binary, addr, dataDir string) {
+	t.Helper()
+
+	cmd := exec.Command(binary, "-create-admin")
+	cmd.Env = serviceEnv(addr, dataDir)
+	cmd.Stdin = strings.NewReader("second@example.com\n" + adminPassword + "\n")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("second binary -create-admin succeeded, want refusal")
+	}
+	if !strings.Contains(strings.ToLower(string(output)), "already exists") {
+		t.Fatalf("second binary -create-admin output = %q, want already-exists error", output)
+	}
+}
+
+func postJSON(t *testing.T, client *http.Client, url string, payload any) (int, http.Header, []byte) {
+	t.Helper()
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer response.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		t.Fatalf("read %s: %v", url, err)
+	}
+	return response.StatusCode, response.Header, responseBody
 }

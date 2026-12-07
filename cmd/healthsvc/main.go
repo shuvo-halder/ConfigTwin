@@ -1,7 +1,8 @@
-// Command healthsvc is the minimal Phase 00 health-check service.
+// Command healthsvc is the ConfigTwin service entrypoint.
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -12,27 +13,37 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"configtwin/internal/auth"
 	"configtwin/internal/config"
+	"configtwin/internal/database"
 	"configtwin/internal/health"
+	"configtwin/internal/httpapi"
 	"configtwin/internal/storage"
 )
 
-const serviceName = "configtwin-health"
+const (
+	serviceName             = "configtwin-health"
+	adminInputLimit         = 4 << 10
+	startupPurgeTimeout     = 3 * time.Second
+	credentialReadErrorHint = "expected two stdin lines: administrator email, then password"
+)
 
 // version is overridden at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("healthsvc", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	healthcheck := flags.Bool("healthcheck", false, "probe the local health endpoint and exit")
+	createAdmin := flags.Bool("create-admin", false, "create the initial administrator from stdin and exit")
 	showVersion := flags.Bool("version", false, "print version and exit")
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -60,6 +71,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
+	if *createAdmin {
+		return createInitialAdmin(cfg, stdin, stdout, stderr, logger)
+	}
+
 	store, err := storage.Open(cfg.DataDir)
 	if err != nil {
 		logger.Error("could not open persistent storage", "error", err)
@@ -71,14 +86,51 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	handler, err := health.New(health.Options{
+	db, err := database.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		logger.Error("could not open database", "error", err)
+		return 1
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			logger.Error("could not close database", "error", err)
+		}
+	}()
+
+	authService, err := auth.NewService(db.SQL(), auth.DefaultPasswordParams, cfg.SessionTTL)
+	if err != nil {
+		logger.Error("could not initialise authentication", "error", err)
+		return 1
+	}
+
+	purgeCtx, cancelPurge := context.WithTimeout(context.Background(), startupPurgeTimeout)
+	removed, err := authService.PurgeExpiredSessions(purgeCtx)
+	cancelPurge()
+	if err != nil {
+		logger.Warn("could not purge expired sessions", "error", err)
+	} else if removed > 0 {
+		logger.Info("purged expired sessions", "count", removed)
+	}
+
+	healthHandler, err := health.New(health.Options{
 		Service:    serviceName,
 		Version:    version,
-		Readiness:  store,
+		Readiness:  readiness{store: store, db: db},
 		InstanceID: store.InstanceID,
 	})
 	if err != nil {
 		logger.Error("could not build health handler", "error", err)
+		return 1
+	}
+
+	handler, err := httpapi.New(httpapi.Options{
+		Health:        healthHandler,
+		Auth:          authService,
+		Logger:        logger,
+		SecureCookies: cfg.SecureCookies,
+	})
+	if err != nil {
+		logger.Error("could not build HTTP handler", "error", err)
 		return 1
 	}
 
@@ -108,12 +160,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		errCh <- server.Serve(listener)
 	}()
 
-	logger.Info("health service started",
+	logger.Info("service started",
 		"service", serviceName,
 		"version", version,
 		"addr", listener.Addr().String(),
 		"data_dir", cfg.DataDir,
 		"instance_id", instanceID,
+		"session_ttl", cfg.SessionTTL.String(),
+		"secure_cookies", cfg.SecureCookies,
 	)
 
 	select {
@@ -140,8 +194,91 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	logger.Info("health service stopped")
+	logger.Info("service stopped")
 	return 0
+}
+
+// readiness combines the Phase 00 storage probe with a database query so the
+// service only reports ready when both persistent systems are usable.
+type readiness struct {
+	store *storage.Store
+	db    *database.DB
+}
+
+func (r readiness) Probe() error {
+	if err := r.store.Probe(); err != nil {
+		return err
+	}
+	return r.db.Probe()
+}
+
+func createInitialAdmin(cfg config.Config, stdin io.Reader, stdout, stderr io.Writer, logger *slog.Logger) int {
+	db, err := database.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		logger.Error("could not open database", "error", err)
+		return 1
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			logger.Error("could not close database", "error", err)
+		}
+	}()
+
+	authService, err := auth.NewService(db.SQL(), auth.DefaultPasswordParams, cfg.SessionTTL)
+	if err != nil {
+		logger.Error("could not initialise authentication", "error", err)
+		return 1
+	}
+
+	email, password, err := readAdminCredentials(stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "could not read administrator credentials: %v (%s)\n", err, credentialReadErrorHint)
+		return 1
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if _, err := authService.CreateInitialAdmin(ctx, email, password); err != nil {
+		if errors.Is(err, auth.ErrAdminExists) {
+			fmt.Fprintln(stderr, "an administrator already exists; refusing to create another")
+			return 1
+		}
+		fmt.Fprintf(stderr, "could not create initial administrator: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintln(stdout, "initial administrator created")
+	return 0
+}
+
+// readAdminCredentials reads email and password from separate stdin lines so
+// the password never appears in process arguments or logs.
+func readAdminCredentials(stdin io.Reader) (string, string, error) {
+	reader := bufio.NewReader(io.LimitReader(stdin, adminInputLimit))
+
+	readLine := func(label string) (string, error) {
+		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if line == "" && errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("missing %s", label)
+		}
+		line = strings.TrimSuffix(line, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		return line, nil
+	}
+
+	email, err := readLine("administrator email")
+	if err != nil {
+		return "", "", err
+	}
+	password, err := readLine("administrator password")
+	if err != nil {
+		return "", "", err
+	}
+	return email, password, nil
 }
 
 func checkHealth(listenAddr string) error {

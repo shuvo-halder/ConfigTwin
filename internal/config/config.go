@@ -1,30 +1,45 @@
-// Package config loads and validates the health service configuration.
+// Package config loads and validates the service configuration.
 package config
 
 import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	// DefaultListenAddr binds to loopback so an unauthenticated service is not
-	// reachable from other hosts by default.
+	// DefaultListenAddr binds to loopback so services are not reachable from
+	// other hosts by default.
 	DefaultListenAddr = "127.0.0.1:8080"
 	// DefaultDataDir is the local, git-ignored persistent data directory.
 	DefaultDataDir = "./data"
+	// DefaultDBFile is the database filename inside DataDir.
+	DefaultDBFile = "configtwin.db"
 	// DefaultShutdownTimeout is the grace period for in-flight requests.
 	DefaultShutdownTimeout = 10 * time.Second
+	// DefaultSessionTTL is the absolute lifetime of an authenticated session.
+	DefaultSessionTTL = 12 * time.Hour
+	// DefaultSecureCookies requires HTTPS for session cookies. Local plain-HTTP
+	// development must explicitly opt out.
+	DefaultSecureCookies = true
+
+	// MinSessionTTL and MaxSessionTTL bound the session lifetime.
+	MinSessionTTL = 5 * time.Minute
+	MaxSessionTTL = 30 * 24 * time.Hour
 )
 
-// Config is the runtime configuration for the health service.
+// Config is the runtime configuration for the service.
 type Config struct {
 	ListenAddr      string
 	DataDir         string
+	DBPath          string
 	ShutdownTimeout time.Duration
+	SessionTTL      time.Duration
+	SecureCookies   bool
 }
 
 // Load reads configuration from the process environment.
@@ -51,6 +66,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("config: DATA_DIR must not be empty")
 	}
 
+	cfg.DBPath = envOr(lookup, "DB_PATH", filepath.Join(cfg.DataDir, DefaultDBFile))
+	if strings.TrimSpace(cfg.DBPath) == "" {
+		return Config{}, fmt.Errorf("config: DB_PATH must not be empty")
+	}
+
 	rawTimeout := strings.TrimSpace(envOr(lookup, "SHUTDOWN_TIMEOUT", DefaultShutdownTimeout.String()))
 	timeout, err := time.ParseDuration(rawTimeout)
 	if err != nil {
@@ -60,6 +80,26 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("config: SHUTDOWN_TIMEOUT must be positive, got %q", rawTimeout)
 	}
 	cfg.ShutdownTimeout = timeout
+
+	rawSessionTTL := strings.TrimSpace(envOr(lookup, "SESSION_TTL", DefaultSessionTTL.String()))
+	sessionTTL, err := time.ParseDuration(rawSessionTTL)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: SESSION_TTL %q: %w", rawSessionTTL, err)
+	}
+	if sessionTTL < MinSessionTTL || sessionTTL > MaxSessionTTL {
+		return Config{}, fmt.Errorf(
+			"config: SESSION_TTL must be between %s and %s, got %q",
+			MinSessionTTL, MaxSessionTTL, rawSessionTTL,
+		)
+	}
+	cfg.SessionTTL = sessionTTL
+
+	rawSecure := strings.TrimSpace(envOr(lookup, "SESSION_COOKIE_SECURE", strconv.FormatBool(DefaultSecureCookies)))
+	secure, err := strconv.ParseBool(rawSecure)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: SESSION_COOKIE_SECURE %q must be true or false", rawSecure)
+	}
+	cfg.SecureCookies = secure
 
 	return cfg, nil
 }

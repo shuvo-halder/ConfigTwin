@@ -145,9 +145,10 @@ The smoke test also confirmed:
 3. **Production image reference is a placeholder.** It uses an `.invalid`
    registry and an all-zero digest. A real delivery pipeline must replace it
    with an immutable digest before any deployment.
-4. **No authentication or TLS exists yet.** This is intentional for Phase 00.
-   The service must remain on loopback/private networks; public exposure
-   requires a later, explicitly scoped phase.
+4. **No TLS exists yet.** Phase 00 intentionally had no authentication; Phase
+   01 adds authentication and sessions, but the service must remain on
+   loopback/private networks until a TLS-terminating proxy and public-exposure
+   review are added.
 5. **No CI pipeline** was added. Local scripts exist and pass, but automated
    enforcement is out of Phase 00 scope.
 6. **Smoke-test wall time varies** (observed roughly 20s to 73s) due to
@@ -178,5 +179,212 @@ The smoke test also confirmed:
    - `docker compose -f deploy/production/compose.prod.template.yaml --env-file deploy/production/.env config`
 2. Resolve any issues found by those commands before declaring container
    acceptance criteria met.
-3. Do **not** begin a future phase. Phase 00 verification is the stopping
-   point.
+3. Phase 00 verification was the stopping point at the time; Phase 01 was
+   started only under a later explicit instruction.
+
+## Phase 01 — Core Backend Foundation
+
+**Status:** Implementation complete; local verification passed. Container
+runtime verification remains **pending** because no supported Docker runtime is
+available in this environment.
+
+**Date:** 2026-12-07
+
+### Starting point
+
+Phase 00 was complete and verified locally. Its health endpoints, storage
+probe, instance ID, graceful shutdown, healthcheck mode, hardened image,
+Compose files, and deployment templates were preserved. No existing
+functionality was replaced.
+
+### What was implemented
+
+- Versioned SQLite persistence:
+  - `modernc.org/sqlite`, the pure-Go driver, so the image still builds with
+    `CGO_ENABLED=0`.
+  - Embedded `NNNN_name.sql` migrations with SHA-256 checksums, ordered
+    application, transactional rollback, duplicate/missing-version detection,
+    and protection against an edited applied migration or newer schema.
+  - `users` and `sessions` tables with foreign keys, STRICT typing, and indexes.
+  - WAL journaling, foreign keys, busy timeout, and a single pooled connection.
+- Configuration:
+  - `DB_PATH`, defaulting to `DATA_DIR/configtwin.db`.
+  - Bounded `SESSION_TTL` (`5m`–`30d`, default `12h`).
+  - `SESSION_COOKIE_SECURE` with a secure default.
+  - Existing listen address, data directory, and shutdown validation preserved.
+- HTTP routing:
+  - Phase 00 `/healthz` and `/readyz` preserved.
+  - `POST /api/v1/auth/login`, `GET /api/v1/auth/session`, and
+    `POST /api/v1/auth/logout`.
+  - JSON request limits, strict decoding, JSON errors, and security headers.
+  - Readiness now requires both writable storage and a database query.
+- Initial administrator:
+  - CLI-only `-create-admin`; email and password read from two stdin lines so
+    the password never appears in argv or logs.
+  - Guarded single-statement insert, permitted only while `users` is empty, so
+    concurrent bootstraps cannot create two administrators.
+  - Normalized and validated email; minimum 12-character password; no default
+    accounts and no HTTP registration endpoint.
+- Authentication and sessions:
+  - PBKDF2-HMAC-SHA256 with random 128-bit salts, 256-bit keys, 600,000
+    iterations, encoded parameters, and constant-time verification.
+  - Comparable hashing work for unknown accounts, wrong passwords, and
+    malformed emails; all return one generic `401` body.
+  - 256-bit opaque session tokens stored only as SHA-256 hashes.
+  - Absolute expiry, logout revocation, and startup purge of expired sessions.
+  - `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure`-by-default session cookie.
+  - Same-origin (`Origin`/`Host`) checks for state-changing requests.
+- Tests:
+  - Migration ordering, checksums, rollback, missing/newer schema, duplicate
+    versions.
+  - Password known vectors, unique salts, malformed hashes, policy.
+  - Bootstrap success, duplicate refusal, concurrency, invalid input.
+  - Authentication, user lookup, session creation, expiry, revocation, purge,
+    foreign-key enforcement.
+  - HTTP routing, login/session/logout, generic failures, input validation,
+    cookie attributes, CSRF rejection, readiness/error non-leakage.
+  - Readiness composite requiring storage and database.
+  - Updated smoke test: bootstrap, duplicate refusal, database creation,
+    unauthenticated start, login, session, restart persistence, logout.
+  - Static checks for no seeded accounts and production secure cookies.
+
+### Changed files
+
+| File | Change |
+|------|--------|
+| `go.mod`, `go.sum` | Added `modernc.org/sqlite` and its pure-Go dependencies. |
+| `.gitignore`, `.dockerignore` | Exclude SQLite database/WAL/SHM files from source and image context. |
+| `internal/database/database.go` | SQLite open/DSN, WAL/foreign keys, readiness probe. |
+| `internal/database/migrate.go` | Embedded, checksummed, transactional migrations. |
+| `internal/database/migrations/0001_initial.sql` | `users` and `sessions` schema; no seed data. |
+| `internal/database/database_test.go` | Open, persistence, probe, failure tests. |
+| `internal/database/migrate_test.go` | Ordering, checksum, rollback, version tests. |
+| `internal/auth/password.go` | PBKDF2 hashing, encoding, verification, policy. |
+| `internal/auth/service.go` | Administrator bootstrap, authentication, sessions. |
+| `internal/auth/password_test.go` | Known vectors, salts, malformed hashes, policy. |
+| `internal/auth/service_test.go` | Bootstrap, auth, session lifecycle/expiry/concurrency. |
+| `internal/httpapi/httpapi.go` | Router, JSON API, cookies, CSRF, security headers. |
+| `internal/httpapi/httpapi_test.go` | Endpoint, cookie, CSRF, error, readiness tests. |
+| `internal/config/config.go` | DB path, session TTL, secure-cookie configuration. |
+| `internal/config/config_test.go` | New defaults, overrides, invalid values. |
+| `cmd/healthsvc/main.go` | DB/auth wiring, admin CLI, composite readiness, shutdown. |
+| `cmd/healthsvc/main_test.go` | Admin input/bootstrap, readiness, updated CLI tests. |
+| `test/smoke/smoke_test.go` | Bootstrap, login/session/logout, restart persistence. |
+| `test/deploy/static_test.go` | No seeded accounts; production secure cookies. |
+| `Dockerfile` | Copies `go.sum` for reproducible module download; updated description label. |
+| `compose.yaml` | Explicitly disables secure cookies for loopback HTTP. |
+| `deploy/production/compose.prod.template.yaml` | Explicit secure cookies. |
+| `deploy/production/.env.example` | Notes that credentials stay out of the environment file. |
+| `deploy/production/README.md` | Admin bootstrap, DB backup/sensitivity, proxy Host. |
+| `scripts/verify.ps1`, `scripts/verify.sh` | Phase 01 verification labels. |
+| `AGENTS.md`, `README.md`, `docs/ROADMAP.md`, `docs/SECURITY.md` | Phase 01 scope, usage, security posture. |
+| `docs/PROGRESS.md` | This record. |
+
+### Verification commands and results
+
+Run from the repository root on Windows with Go 1.25.1.
+
+| Command | Result |
+|---------|--------|
+| `gofmt -l cmd internal test` | **Pass** — no output. |
+| `go vet ./...` | **Pass** — no output. |
+| `go test ./... -count=1` | **Pass** — `cmd/healthsvc` 15.637s, `internal/auth` 4.004s, `internal/config` 2.051s, `internal/database` 4.869s, `internal/health` 3.003s, `internal/httpapi` 1.283s, `internal/storage` 2.900s, `test/deploy` 2.384s. |
+| `go test -tags=smoke -count=1 ./test/smoke` | **Pass** — `configtwin/test/smoke` 35.063s. |
+| `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1` | **Pass** — all local Phase 01 checks passed. |
+| `go build -trimpath -o <temp>\configtwin-healthsvc-phase01.exe ./cmd/healthsvc` | **Pass** — binary printed `dev` for `-version`. |
+| `bash -n scripts/verify.sh` (Git Bash) | **Pass** — shell syntax OK. WSL `bash` failed to start its user session on the final attempt, so Git Bash was used. |
+| `docker --version` / `docker compose version` | **Not run** — `docker` is not installed/available. |
+| WSL `command -v docker` / `command -v podman` | **Not available** — both report not found; WSL also failed to start its user session. |
+
+The smoke test also confirmed:
+
+- `-create-admin` creates the database and administrator; a second attempt is
+  refused with an already-exists error.
+- `configtwin.db` exists in the data directory.
+- `/healthz` and `/readyz` remain functional; readiness includes the database.
+- Session lookup before login returns `401`.
+- Login returns `200` without echoing the password or session token.
+- Session lookup after login returns `200`; the session survives a restart of
+  the real binary against the same data directory.
+- Logout returns `204`; subsequent session lookup returns `401`.
+- Instance ID persistence, `404`/`405` behavior, and binary `-healthcheck`
+  still pass.
+- The readiness-failure check after data-directory removal runs when the host
+  permits removal; on some Windows runs the open database prevents removal and
+  the test logs that it skipped the assertion.
+
+### Acceptance criteria status
+
+| # | Criterion | Status |
+|---|-----------|--------|
+| 1 | `go build ./cmd/healthsvc` succeeds | **Met** — verified. |
+| 2 | `go vet ./...` clean and files formatted | **Met** — verified. |
+| 3 | `go test ./... -count=1` passes | **Met** — all eight packages pass. |
+| 4 | Smoke test passes against the real binary | **Met** — verified. |
+| 5 | Migrations apply once, idempotently, checksum-checked, rollback on failure | **Met** — migration tests cover each case. |
+| 6 | Readiness requires writable storage and a responsive database | **Met** — composite probe and tests. |
+| 7 | Bootstrap only when empty; rejects weak/malformed input; never prints password | **Met** — service, CLI, and smoke tests. |
+| 8 | Login works; only token hashes stored; session survives restart | **Met** — unit and smoke tests. |
+| 9 | Cookie is HttpOnly, SameSite=Lax, Path=/, Secure by default; dev opts out | **Met** — cookie tests and Compose static checks. |
+| 10 | Generic response for unknown/wrong/malformed credentials | **Met** — response equality test. |
+| 11 | Logout revokes; expired sessions rejected/removed | **Met** — unit tests. |
+| 12 | Mismatched Origin rejected on state-changing requests | **Met** — API tests. |
+| 13 | No passwords, hashes, tokens, or internal errors leaked | **Met** — tests and manual review; logs contain no credentials. |
+| 14 | PROGRESS.md records actual results, files, and unresolved issues | **Met** — this document. |
+
+### Unresolved issues
+
+1. **Container runtime verification is still pending.** Docker is unavailable
+   and WSL cannot run it, so the image build, Compose startup, in-container
+   migrations, administrator bootstrap, volume persistence, and production
+   template validation were not executed. The files remain covered by static
+   tests and review only.
+2. **No login rate limiting or account lockout.** Online password guessing is
+   bounded only by PBKDF2 cost and network privacy. This is required before any
+   public exposure.
+3. **No TLS in the service.** The `Secure` cookie and private-network posture
+   assume a TLS-terminating reverse proxy. The proxy must preserve the original
+   `Host` header for the Origin check.
+4. **No MFA, password reset, email verification, audit logging, or account
+   management API.** Only a single bootstrapped administrator exists.
+5. **Re-login does not revoke older sessions.** A user can hold multiple valid
+   sessions until they expire or are logged out individually.
+6. **No anti-CSRF token.** Phase 01 relies on `SameSite=Lax`, JSON-only
+   requests, and Origin/Host checks; revisit for any future browser UI.
+7. **SQLite file permissions depend on the host/container umask.** The data
+   directory is mode `0750`, but WAL/SHM files inherit the process umask. The
+   volume must be protected and backups encrypted.
+8. **Smoke-test wall time varies significantly** (observed roughly 35s to 140s)
+   because each bootstrap/login performs real PBKDF2 work and the host is slow.
+   CI timeouts should allow several minutes.
+9. **No CI pipeline.** Local scripts pass, but enforcement is out of scope.
+
+### Deviations and notes
+
+- Phase 00 deliberately used only the standard library. Phase 01 adds one
+  external module, `modernc.org/sqlite`, because persistent migrations require a
+  driver. The pure-Go driver avoids CGO and keeps the static image build.
+- PBKDF2 is implemented locally because Go's standard library does not expose
+  it and `golang.org/x/crypto` would add another dependency. The implementation
+  is tested against published PBKDF2-HMAC-SHA256 vectors.
+- The bootstrap CLI reads two stdin lines rather than accepting a password flag
+  to keep credentials out of process arguments and logs.
+- The session is cookie-only; no Bearer-token API mode was added.
+- Development Compose opts out of secure cookies only for loopback HTTP.
+  Production keeps the secure default and sets it explicitly.
+- No production infrastructure was modified, and no real credentials were
+  requested, generated, or stored.
+
+### Next steps
+
+1. When Docker is available, run and record:
+   - `docker build -t configtwin/health:dev .`
+   - `docker compose config`
+   - `docker compose up -d --build`
+   - `docker compose run --rm -T health -create-admin`
+   - login/session/logout and restart persistence checks against the volume
+   - `docker compose -f deploy/production/compose.prod.template.yaml --env-file deploy/production/.env config`
+2. Resolve any issues those commands reveal before declaring container
+   acceptance criteria met.
+3. Do **not** begin a phase after Phase 01. Phase 01 verification is the
+   stopping point.
