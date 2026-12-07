@@ -22,6 +22,7 @@ import (
 	"configtwin/internal/database"
 	"configtwin/internal/health"
 	"configtwin/internal/httpapi"
+	"configtwin/internal/servermgmt"
 	"configtwin/internal/storage"
 )
 
@@ -103,13 +104,25 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	serverService, err := servermgmt.NewService(db.SQL(), cfg.EnrollmentTTL)
+	if err != nil {
+		logger.Error("could not initialise server management", "error", err)
+		return 1
+	}
+
 	purgeCtx, cancelPurge := context.WithTimeout(context.Background(), startupPurgeTimeout)
 	removed, err := authService.PurgeExpiredSessions(purgeCtx)
-	cancelPurge()
 	if err != nil {
 		logger.Warn("could not purge expired sessions", "error", err)
 	} else if removed > 0 {
 		logger.Info("purged expired sessions", "count", removed)
+	}
+	removedTokens, err := serverService.PurgeExpiredEnrollmentTokens(purgeCtx)
+	cancelPurge()
+	if err != nil {
+		logger.Warn("could not purge expired enrollment tokens", "error", err)
+	} else if removedTokens > 0 {
+		logger.Info("purged expired enrollment tokens", "count", removedTokens)
 	}
 
 	healthHandler, err := health.New(health.Options{
@@ -126,6 +139,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	handler, err := httpapi.New(httpapi.Options{
 		Health:        healthHandler,
 		Auth:          authService,
+		Servers:       serverService,
 		Logger:        logger,
 		SecureCookies: cfg.SecureCookies,
 	})
@@ -167,6 +181,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		"data_dir", cfg.DataDir,
 		"instance_id", instanceID,
 		"session_ttl", cfg.SessionTTL.String(),
+		"enrollment_ttl", cfg.EnrollmentTTL.String(),
 		"secure_cookies", cfg.SecureCookies,
 	)
 

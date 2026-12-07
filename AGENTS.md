@@ -2,12 +2,12 @@
 
 ## Current state
 
-The repository is at **Phase 01 — Core Backend Foundation** only. It contains
-the Phase 00 health-check deployment foundation plus embedded SQLite migrations,
-environment configuration, HTTP routing, CLI-only initial administrator
-creation, password authentication, and database-backed sessions. It does not
-implement product features. Do not implement later phases without an explicit
-instruction and an updated roadmap.
+The repository is at **Phase 02 — Server Management** only. It contains the
+Phase 00 deployment foundation, Phase 01 authentication/sessions, and Phase 02
+server registration, groups, one-time enrollment, and scoped credential
+management. It does not implement configuration collection/comparison, a UI, or
+later phases. Do not implement later phases without an explicit instruction and
+an updated roadmap.
 
 ## Commands
 
@@ -24,7 +24,7 @@ instruction and an updated roadmap.
 
 Defaults: `LISTEN_ADDR=127.0.0.1:8080`, `DATA_DIR=./data`,
 `DB_PATH=./data/configtwin.db`, `SHUTDOWN_TIMEOUT=10s`,
-`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`.
+`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`, `ENROLLMENT_TTL=15m`.
 
 ## Layout
 
@@ -33,6 +33,7 @@ Defaults: `LISTEN_ADDR=127.0.0.1:8080`, `DATA_DIR=./data`,
 - `internal/database` — SQLite connection, embedded migrations, checksums.
 - `internal/health` — HTTP handlers and response/security headers.
 - `internal/auth` — password hashing, initial admin, users, sessions.
+- `internal/servermgmt` — server groups, registration, enrollment, credentials.
 - `internal/httpapi` — top-level routing, JSON API, cookie/CSRF controls.
 - `internal/storage` — data-directory probe and persistent instance ID.
 - `test/smoke` — end-to-end binary test behind the `smoke` build tag.
@@ -66,6 +67,17 @@ own review and tests:
     Only loopback development may set `SESSION_COOKIE_SECURE=false`.
 11. Credential failures must return one generic response for unknown accounts,
     wrong passwords, and malformed emails.
+12. Server-management endpoints require an admin session except one-time
+    enrollment redemption, which is authenticated solely by a valid token.
+13. Enrollment tokens and server credentials must be crypto-random, stored only
+    as SHA-256 hashes, and returned in plaintext only in the response that
+    creates them.
+14. Enrollment tokens expire and are single-use. Redemption must consume the
+    token atomically before issuing a credential.
+15. Credential rotation must revoke the old credential and issue the replacement
+    atomically. Revocation must remain idempotent.
+16. Supported scopes are exactly `config:read` and `config:write`. Do not add a
+    credential-use endpoint without a later phase and its own review.
 
 ## Change discipline
 
@@ -103,4 +115,20 @@ own review and tests:
   covered by tests.
 - Health/readiness behavior is preserved; readiness also checks the database.
 - Unit tests, vet, and the local smoke test pass.
+- `docs/PROGRESS.md` records actual results and unresolved issues.
+
+## Phase 02 definition of done
+
+- Migration 0002 creates groups, servers, enrollment tokens, and credentials
+  idempotently without seeding data.
+- Administrators can register and manage servers and groups.
+- One-time enrollment tokens expire, are stored only as hashes, and are
+  consumed atomically exactly once.
+- Redemption issues a scoped credential whose secret is returned only once and
+  stored only as a hash.
+- Credential rotation revokes the previous credential atomically; revocation is
+  idempotent; server deletion cascades tokens and credentials.
+- Server-management endpoints require an admin session, CSRF origin checks
+  still apply, and secrets never appear in lists, logs, or errors.
+- Unit tests, vet, formatting, and the local smoke test pass.
 - `docs/PROGRESS.md` records actual results and unresolved issues.

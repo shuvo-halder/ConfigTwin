@@ -126,6 +126,128 @@ func TestLocalHealthService(t *testing.T) {
 		t.Fatalf("session after login status = %d, want 200: %v", status, sessionBody)
 	}
 
+	// Phase 02: server groups, registration, one-time enrollment, and scoped
+	// credential rotation/revocation.
+	if status, _, _ := getJSON(t, client, baseURL+"/api/v1/server-groups"); status != http.StatusUnauthorized {
+		t.Fatalf("server groups without a session status = %d, want 401", status)
+	}
+
+	status, _, groupBody := postJSON(t, authClient, baseURL+"/api/v1/server-groups", map[string]string{
+		"name":        "web",
+		"description": "web tier",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create group status = %d, want 201: %s", status, groupBody)
+	}
+	var group struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(groupBody, &group); err != nil {
+		t.Fatal(err)
+	}
+	if group.ID == "" {
+		t.Fatalf("create group response has no id: %s", groupBody)
+	}
+
+	status, _, serverBody := postJSON(t, authClient, baseURL+"/api/v1/servers", map[string]any{
+		"name":     "web-1",
+		"group_id": group.ID,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create server status = %d, want 201: %s", status, serverBody)
+	}
+	var server struct {
+		ID      string  `json:"id"`
+		GroupID *string `json:"group_id"`
+	}
+	if err := json.Unmarshal(serverBody, &server); err != nil {
+		t.Fatal(err)
+	}
+	if server.ID == "" || server.GroupID == nil || *server.GroupID != group.ID {
+		t.Fatalf("create server response = %s", serverBody)
+	}
+
+	status, _, enrollmentBody := postJSON(t, authClient, baseURL+"/api/v1/servers/"+server.ID+"/enrollment-tokens", map[string]string{
+		"scope": "config:read",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create enrollment token status = %d, want 201: %s", status, enrollmentBody)
+	}
+	var enrollment struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(enrollmentBody, &enrollment); err != nil {
+		t.Fatal(err)
+	}
+	if enrollment.Token == "" {
+		t.Fatalf("create enrollment token response has no token: %s", enrollmentBody)
+	}
+
+	status, _, redeemBody := postJSON(t, client, baseURL+"/api/v1/enrollments/redeem", map[string]string{
+		"token": enrollment.Token,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("redeem enrollment status = %d, want 201: %s", status, redeemBody)
+	}
+	var redemption struct {
+		Server struct {
+			ID string `json:"id"`
+		} `json:"server"`
+		Credential struct {
+			ID    string `json:"id"`
+			Scope string `json:"scope"`
+		} `json:"credential"`
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(redeemBody, &redemption); err != nil {
+		t.Fatal(err)
+	}
+	if redemption.Server.ID != server.ID || redemption.Credential.ID == "" || redemption.Credential.Scope != "config:read" || redemption.Secret == "" {
+		t.Fatalf("redeem enrollment response = %s", redeemBody)
+	}
+	if strings.Contains(string(redeemBody), enrollment.Token) {
+		t.Fatal("redeem response echoed the raw enrollment token")
+	}
+
+	if status, _, body := postJSON(t, client, baseURL+"/api/v1/enrollments/redeem", map[string]string{
+		"token": enrollment.Token,
+	}); status != http.StatusUnauthorized {
+		t.Fatalf("second redeem status = %d, want 401: %s", status, body)
+	}
+
+	status, _, credentialList := getJSON(t, authClient, baseURL+"/api/v1/servers/"+server.ID+"/credentials")
+	if status != http.StatusOK {
+		t.Fatalf("list credentials status = %d, want 200: %v", status, credentialList)
+	}
+	encodedList, _ := json.Marshal(credentialList)
+	if strings.Contains(string(encodedList), redemption.Secret) {
+		t.Fatal("credential list exposed the raw credential secret")
+	}
+
+	status, _, rotateBody := postJSON(t, authClient, baseURL+"/api/v1/credentials/"+redemption.Credential.ID+"/rotate", nil)
+	if status != http.StatusCreated {
+		t.Fatalf("rotate credential status = %d, want 201: %s", status, rotateBody)
+	}
+	var rotated struct {
+		Credential struct {
+			ID string `json:"id"`
+		} `json:"credential"`
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(rotateBody, &rotated); err != nil {
+		t.Fatal(err)
+	}
+	if rotated.Credential.ID == "" || rotated.Secret == "" || rotated.Credential.ID == redemption.Credential.ID {
+		t.Fatalf("rotate credential response = %s", rotateBody)
+	}
+
+	if status, _, body := postJSON(t, authClient, baseURL+"/api/v1/credentials/"+redemption.Credential.ID+"/rotate", nil); status != http.StatusConflict {
+		t.Fatalf("rotate revoked credential status = %d, want 409: %s", status, body)
+	}
+	if status, _, body := postJSON(t, authClient, baseURL+"/api/v1/credentials/"+rotated.Credential.ID+"/revoke", nil); status != http.StatusNoContent {
+		t.Fatalf("revoke credential status = %d, want 204: %s", status, body)
+	}
+
 	// The unauthenticated endpoints must work without credentials. They are
 	// kept private by binding to loopback / Docker private networks instead.
 	stopService(first)
@@ -141,6 +263,17 @@ func TestLocalHealthService(t *testing.T) {
 	// Sessions are database-backed, so they survive a service restart.
 	if status, _, body := getJSON(t, authClient, baseURL+"/api/v1/auth/session"); status != http.StatusOK {
 		t.Fatalf("session after restart status = %d, want 200: %v\nlogs:\n%s", status, body, secondLogs)
+	}
+
+	// Phase 02 state is also database-backed and must survive the restart.
+	if status, _, body := getJSON(t, authClient, baseURL+"/api/v1/server-groups/"+group.ID); status != http.StatusOK {
+		t.Fatalf("group after restart status = %d, want 200: %v", status, body)
+	}
+	if status, _, body := getJSON(t, authClient, baseURL+"/api/v1/servers/"+server.ID); status != http.StatusOK {
+		t.Fatalf("server after restart status = %d, want 200: %v", status, body)
+	}
+	if status, _, body := getJSON(t, authClient, baseURL+"/api/v1/servers/"+server.ID+"/credentials"); status != http.StatusOK {
+		t.Fatalf("credentials after restart status = %d, want 200: %v", status, body)
 	}
 
 	if status, _, body := postJSON(t, authClient, baseURL+"/api/v1/auth/logout", nil); status != http.StatusNoContent {

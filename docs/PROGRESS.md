@@ -388,3 +388,202 @@ The smoke test also confirmed:
    acceptance criteria met.
 3. Do **not** begin a phase after Phase 01. Phase 01 verification is the
    stopping point.
+
+## Phase 02 — Server Management
+
+**Status:** Implementation complete; local verification passed. Container
+runtime verification remains **pending** because no supported Docker runtime is
+available in this environment.
+
+**Date:** 2026-12-07
+
+### Starting point
+
+Phase 00 and Phase 01 were complete and verified locally. Their health probes,
+storage instance ID, hardened image and templates, SQLite migration framework,
+administrator bootstrap, password authentication, sessions, cookie controls, and
+CSRF checks were preserved. No existing behavior was replaced.
+
+### What was implemented
+
+- Migration `0002_server_management.sql`:
+  - `server_groups` with case-insensitive unique names.
+  - `servers` with an optional `group_id` and `ON DELETE SET NULL`.
+  - `enrollment_tokens` with token hashes, scope, expiry, and use time.
+  - `server_credentials` with credential hashes, scope, revocation time, and
+    rotation replacement.
+  - Indexes for group membership and token/credential lookup; scope `CHECK`
+    constraints.
+  - No seeded groups, servers, tokens, or credentials.
+- Server-management service (`internal/servermgmt`):
+  - Group create/list/get/update/delete.
+  - Server create/list/get/update/delete and group assignment.
+  - Name/description validation and case-insensitive uniqueness.
+  - Server deletion cascades enrollment tokens and credentials; group deletion
+    ungroups servers.
+  - One-time enrollment token creation with 256-bit tokens, SHA-256 hash
+    storage, `ENROLLMENT_TTL` expiry, and atomic single use.
+  - Credential issuance, metadata listing, rotation, and revocation.
+  - Rotation inserts a same-scope replacement and revokes the old credential in
+    one transaction; revoked credentials cannot be rotated.
+  - Revocation is idempotent; missing credentials return a generic not-found.
+  - Supported scopes are `config:read` and `config:write`.
+  - Startup purge of expired enrollment tokens.
+- Configuration:
+  - Bounded `ENROLLMENT_TTL` (`1m`–`24h`, default `15m`).
+  - Existing listen, data, database, shutdown, session, and cookie settings
+    preserved.
+- HTTP API:
+  - Admin-session-protected server-group and server CRUD.
+  - Enrollment-token creation.
+  - Token-authenticated enrollment redemption.
+  - Credential issuance, listing, rotation, and revocation.
+  - JSON-only bodies, strict decoding, body limits, existing security headers,
+    and existing same-origin checks.
+  - Raw tokens and credential secrets appear only in the creation/rotation
+    response; lists expose metadata only.
+- Tests:
+  - Migration expectations updated for schema version 2 and the four new
+    tables.
+  - Group/server lifecycle, validation, case-insensitive conflicts, group
+    unassignment, and cascade deletion.
+  - Enrollment token hash storage, single use, expiry, purge, invalid scopes,
+    and concurrent redemption.
+  - Credential issuance, listing, rotation metadata, revoked rotation rejection,
+    idempotent revocation, and raw-secret absence from storage.
+  - HTTP admin protection, CRUD, enrollment/credential flow, secret non-leakage,
+    CSRF rejection, malformed/oversized/unknown-field requests.
+  - Smoke test extended with groups, registration, one-time enrollment,
+    credential rotation/revocation, and restart persistence.
+  - Static check that migration 0002 stores only hashes and seeds no rows.
+
+### Changed files
+
+| File | Change |
+|------|--------|
+| `internal/database/migrations/0002_server_management.sql` | New groups, servers, enrollment-token, and credential schema. |
+| `internal/database/database_test.go` | Schema version 2 and new-table expectations. |
+| `internal/database/migrate_test.go` | Fresh migration list now `[1 2]`. |
+| `internal/servermgmt/service.go` | New server-management service. |
+| `internal/servermgmt/service_test.go` | New lifecycle, enrollment, credential, cascade, and concurrency tests. |
+| `internal/config/config.go` | Added bounded `ENROLLMENT_TTL`. |
+| `internal/config/config_test.go` | Defaults, overrides, empty values, invalid TTL. |
+| `internal/httpapi/httpapi.go` | Wired the server service and management routes. |
+| `internal/httpapi/servers.go` | New management, enrollment, and credential handlers. |
+| `internal/httpapi/httpapi_test.go` | Fixture now constructs the server service. |
+| `internal/httpapi/servers_test.go` | New HTTP management, enrollment, CSRF, and validation tests. |
+| `cmd/healthsvc/main.go` | Service wiring, enrollment purge, startup log field. |
+| `test/smoke/smoke_test.go` | End-to-end Phase 02 flow and restart checks. |
+| `test/deploy/static_test.go` | Migration hash-only and no-seed checks. |
+| `scripts/verify.ps1`, `scripts/verify.sh` | Phase 02 verification labels. |
+| `AGENTS.md`, `README.md`, `docs/ROADMAP.md`, `docs/SECURITY.md` | Phase 02 scope, endpoints, configuration, invariants, and threat model. |
+| `docs/PROGRESS.md` | This record. |
+
+### Verification commands and results
+
+Run from the repository root on Windows with Go 1.25.1.
+
+| Command | Result |
+|---------|--------|
+| `go build ./...` | **Pass** — all packages build. |
+| `gofmt -l cmd internal test` | **Pass** — no output. |
+| `go vet ./...` | **Pass** — no output. |
+| `go test ./... -count=1` | **Pass** — `cmd/healthsvc` 15.500s, `internal/auth` 5.622s, `internal/config` 1.860s, `internal/database` 4.930s, `internal/health` 4.086s, `internal/httpapi` 2.041s, `internal/servermgmt` 3.798s, `internal/storage` 2.150s, `test/deploy` 2.649s. |
+| `go test -tags=smoke -count=1 ./test/smoke` | **Pass** — `configtwin/test/smoke` 75.345s. |
+| `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1` | **Pass** — all local Phase 02 checks passed. |
+| `bash -n scripts/verify.sh` (Git Bash) | **Pass** — shell syntax OK. |
+| `docker --version` / `docker compose version` | **Not run** — `docker` is not installed/available. |
+
+The smoke test also confirmed:
+
+- Administrator bootstrap, duplicate refusal, database creation, and existing
+  health/readiness behavior still work.
+- Server-management endpoints reject requests without an admin session.
+- A group and server can be created; the server records its group.
+- A one-time enrollment token is created, redeemed exactly once, and rejected on
+  a second redemption.
+- Redemption returns the enrolled server and a `config:read` credential secret
+  only once.
+- Credential listing does not expose the raw secret or enrollment token.
+- A credential can be rotated; rotating the now-revoked old credential returns
+  `409`.
+- Revocation returns `204`.
+- Groups, servers, and credential metadata survive a service restart.
+- Session persistence, instance-ID persistence, `404`/`405` behavior, and the
+  binary `-healthcheck` still pass.
+
+### Acceptance criteria status
+
+| # | Criterion | Status |
+|---|-----------|--------|
+| 1 | `go build ./cmd/healthsvc` succeeds | **Met** — verified. |
+| 2 | `go vet ./...` clean and files formatted | **Met** — verified. |
+| 3 | `go test ./... -count=1` passes | **Met** — all nine packages pass. |
+| 4 | Smoke test passes against the real binary | **Met** — verified. |
+| 5 | Migration 0002 applies once and remains idempotent/checksum-checked | **Met** — migration tests updated and pass. |
+| 6 | Group/server CRUD, case-insensitive conflicts, ungroup-on-delete | **Met** — service and HTTP tests. |
+| 7 | 256-bit enrollment tokens, hash-only storage, bound expiry, atomic single use | **Met** — service, HTTP, and concurrency tests. |
+| 8 | Redemption returns a scoped credential; secret shown once and stored hashed | **Met** — service, HTTP, and smoke tests. |
+| 9 | Scopes limited to `config:read`/`config:write` | **Met** — service validation, schema `CHECK`, HTTP tests. |
+| 10 | Rotation revokes old and issues same-scope replacement atomically; no reuse | **Met** — service and HTTP tests. |
+| 11 | Revocation idempotent; missing credentials `404` | **Met** — service and HTTP tests. |
+| 12 | Server deletion cascades tokens and credentials | **Met** — service cascade test. |
+| 13 | Management endpoints require admin; redemption requires valid token | **Met** — HTTP and smoke tests. |
+| 14 | Cross-origin requests rejected; secrets absent from lists/logs/errors | **Met** — HTTP tests and manual review. |
+| 15 | PROGRESS.md records actual results/files/issues | **Met** — this document. |
+
+### Unresolved issues
+
+1. **Container runtime verification is still pending.** Docker is unavailable,
+   so the image build, Compose startup, in-container migration 0002,
+   enrollment/credential flow against the volume, and production template
+   validation were not executed. Static tests and review only.
+2. **Enrollment redemption has no rate limiting.** Tokens are 256-bit and
+   single-use, but the endpoint is unauthenticated and should stay private until
+   rate limiting is added.
+3. **Server credentials do not expire automatically.** They remain valid until
+   rotated or revoked.
+4. **No credential-use endpoint exists**, so scope and revocation enforcement per
+   request has not been implemented or tested. That belongs to a later phase.
+5. **No audit logging** for group/server changes, enrollment, issuance, rotation,
+   or revocation.
+6. **No pagination or bulk operations.** Lists return all groups, servers, or
+   credentials for a server.
+7. **Case-insensitive uniqueness uses SQLite `NOCASE`,** which covers ASCII
+   letters; non-ASCII case variants are treated as distinct.
+8. **No per-server permissions beyond the credential scope.** There is a single
+   administrator role.
+9. **Smoke-test wall time varies significantly** (observed roughly 30s to 140s)
+   because it performs real PBKDF2 work and multiple process restarts; CI
+   timeouts should allow several minutes.
+10. **No CI pipeline.** Local scripts pass, but enforcement is out of scope.
+
+### Deviations and notes
+
+- Enrollment redemption is unauthenticated by administrator session but is
+  authenticated by the one-time token. This supports bootstrapping a server that
+  does not yet have a credential.
+- One credential carries one scope. Multi-scope credentials were not added.
+- Credentials have no expiry in Phase 02; rotation and revocation are the
+  explicit lifecycle controls.
+- Deleting a group ungroups its servers rather than deleting them; deleting a
+  server cascades its tokens and credentials.
+- Raw enrollment tokens and credential secrets are never stored, logged, or
+  listed; only their SHA-256 hashes are persisted.
+- No production infrastructure was modified, and no real credentials were
+  requested, generated, or stored.
+
+### Next steps
+
+1. When Docker is available, run and record:
+   - `docker build -t configtwin/health:dev .`
+   - `docker compose config`
+   - `docker compose up -d --build`
+   - `docker compose run --rm -T health -create-admin`
+   - Phase 02 enrollment/credential flow and restart persistence against the
+     volume
+   - `docker compose -f deploy/production/compose.prod.template.yaml --env-file deploy/production/.env config`
+2. Resolve any issues those commands reveal before declaring container
+   acceptance criteria met.
+3. Do **not** begin a phase after Phase 02. Phase 02 verification is the
+   stopping point.

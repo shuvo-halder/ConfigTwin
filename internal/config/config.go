@@ -26,10 +26,16 @@ const (
 	// DefaultSecureCookies requires HTTPS for session cookies. Local plain-HTTP
 	// development must explicitly opt out.
 	DefaultSecureCookies = true
+	// DefaultEnrollmentTTL is the lifetime of a one-time server enrollment
+	// token.
+	DefaultEnrollmentTTL = 15 * time.Minute
 
 	// MinSessionTTL and MaxSessionTTL bound the session lifetime.
 	MinSessionTTL = 5 * time.Minute
 	MaxSessionTTL = 30 * 24 * time.Hour
+	// MinEnrollmentTTL and MaxEnrollmentTTL bound enrollment-token lifetime.
+	MinEnrollmentTTL = time.Minute
+	MaxEnrollmentTTL = 24 * time.Hour
 )
 
 // Config is the runtime configuration for the service.
@@ -40,6 +46,7 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	SessionTTL      time.Duration
 	SecureCookies   bool
+	EnrollmentTTL   time.Duration
 }
 
 // Load reads configuration from the process environment.
@@ -100,6 +107,19 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("config: SESSION_COOKIE_SECURE %q must be true or false", rawSecure)
 	}
 	cfg.SecureCookies = secure
+
+	rawEnrollmentTTL := strings.TrimSpace(envOr(lookup, "ENROLLMENT_TTL", DefaultEnrollmentTTL.String()))
+	enrollmentTTL, err := time.ParseDuration(rawEnrollmentTTL)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: ENROLLMENT_TTL %q: %w", rawEnrollmentTTL, err)
+	}
+	if enrollmentTTL < MinEnrollmentTTL || enrollmentTTL > MaxEnrollmentTTL {
+		return Config{}, fmt.Errorf(
+			"config: ENROLLMENT_TTL must be between %s and %s, got %q",
+			MinEnrollmentTTL, MaxEnrollmentTTL, rawEnrollmentTTL,
+		)
+	}
+	cfg.EnrollmentTTL = enrollmentTTL
 
 	return cfg, nil
 }

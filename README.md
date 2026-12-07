@@ -1,9 +1,11 @@
 # ConfigTwin
 
-ConfigTwin is currently at **Phase 01 — Core Backend Foundation**. It contains
-a hardened Go service with health probes, embedded SQLite migrations, secure
-initial-administrator bootstrap, password authentication, and database-backed
-sessions. Product features, a UI, and later phases are not implemented.
+ConfigTwin is currently at **Phase 02 — Server Management**. It contains a
+hardened Go service with health probes, embedded SQLite migrations, secure
+initial-administrator bootstrap, password authentication, database-backed
+sessions, server groups, server registration, one-time enrollment, and scoped
+credential rotation/revocation. Configuration collection/comparison, a UI, and
+later phases are not implemented.
 
 ## Endpoints
 
@@ -14,6 +16,15 @@ sessions. Product features, a UI, and later phases are not implemented.
 | `POST /api/v1/auth/login` | Authenticate and start a session | None |
 | `GET /api/v1/auth/session` | Return the current administrator | Session cookie |
 | `POST /api/v1/auth/logout` | Revoke the session | Session cookie |
+| `POST/GET /api/v1/server-groups` | Create or list server groups | Session cookie |
+| `GET/PATCH/DELETE /api/v1/server-groups/{id}` | Manage a server group | Session cookie |
+| `POST/GET /api/v1/servers` | Register or list servers | Session cookie |
+| `GET/PATCH/DELETE /api/v1/servers/{id}` | Manage a server | Session cookie |
+| `POST /api/v1/servers/{id}/enrollment-tokens` | Create a one-time enrollment token | Session cookie |
+| `POST /api/v1/enrollments/redeem` | Redeem a one-time token for a scoped credential | Enrollment token |
+| `GET/POST /api/v1/servers/{id}/credentials` | List metadata or issue a credential | Session cookie |
+| `POST /api/v1/credentials/{id}/rotate` | Rotate a credential and revoke the old one | Session cookie |
+| `POST /api/v1/credentials/{id}/revoke` | Revoke a credential | Session cookie |
 
 The health endpoints are **unauthenticated by design**. They must only be
 reachable on loopback or a private container network. See
@@ -56,6 +67,7 @@ password.
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown deadline. |
 | `SESSION_TTL` | `12h` | Absolute session lifetime, from `5m` to `30d`. |
 | `SESSION_COOKIE_SECURE` | `true` | Require HTTPS for the session cookie. Development Compose sets `false` for loopback HTTP. |
+| `ENROLLMENT_TTL` | `15m` | One-time enrollment-token lifetime, from `1m` to `24h`. |
 
 Empty values fall back to defaults. Invalid addresses, ports, durations, or
 boolean values stop startup with a non-zero exit code.
@@ -84,6 +96,75 @@ curl -c cookies.txt -H 'Content-Type: application/json' \
 curl -b cookies.txt http://127.0.0.1:8080/api/v1/auth/session
 curl -b cookies.txt -X POST http://127.0.0.1:8080/api/v1/auth/logout
 ```
+
+## Server management
+
+Server-management endpoints require the administrator session. Names are
+case-insensitively unique; deleting a group leaves its servers ungrouped, and
+deleting a server cascades its enrollment tokens and credentials.
+
+A typical enrollment flow:
+
+1. Create a group and register a server.
+
+   ```sh
+   curl -b cookies.txt -H 'Content-Type: application/json' \
+     -d '{"name":"web","description":"web tier"}' \
+     http://127.0.0.1:8080/api/v1/server-groups
+
+   curl -b cookies.txt -H 'Content-Type: application/json' \
+     -d '{"name":"web-1","group_id":"<group-id>"}' \
+     http://127.0.0.1:8080/api/v1/servers
+   ```
+
+2. Create a one-time enrollment token and note the `token` value, which is
+   shown only once.
+
+   ```sh
+   curl -b cookies.txt -H 'Content-Type: application/json' \
+     -d '{"scope":"config:read"}' \
+     http://127.0.0.1:8080/api/v1/servers/<server-id>/enrollment-tokens
+   ```
+
+3. Redeem it on the server. This request does not use the administrator cookie;
+   it is authenticated by the one-time token.
+
+   ```sh
+   curl -H 'Content-Type: application/json' \
+     -d '{"token":"<enrollment-token>"}' \
+     http://127.0.0.1:8080/api/v1/enrollments/redeem
+   ```
+
+   The response contains the server, credential metadata, and a `secret` shown
+   only once. Store it securely; the database keeps only its SHA-256 hash.
+
+Supported scopes are `config:read` and `config:write`. There is no endpoint yet
+that accepts a server credential; that belongs to a later phase.
+
+Credential metadata can be listed without exposing secrets:
+
+```sh
+curl -b cookies.txt http://127.0.0.1:8080/api/v1/servers/<server-id>/credentials
+```
+
+Rotate a credential to issue a same-scope replacement and revoke the old one
+atomically:
+
+```sh
+curl -b cookies.txt -X POST \
+  http://127.0.0.1:8080/api/v1/credentials/<credential-id>/rotate
+```
+
+Revoke a credential at any time; revocation is idempotent:
+
+```sh
+curl -b cookies.txt -X POST \
+  http://127.0.0.1:8080/api/v1/credentials/<credential-id>/revoke
+```
+
+Enrollment tokens expire after `ENROLLMENT_TTL`, are single-use, and are
+removed best-effort at startup once expired. Credentials do not expire
+automatically; rotate or revoke them explicitly.
 
 ## Local development
 
@@ -124,9 +205,10 @@ sh scripts/verify.sh
 ```
 
 The smoke test builds the real binary, bootstraps an administrator, starts the
-service on loopback, exercises health and auth endpoints, restarts it against
-the same data directory, and verifies instance-ID and session persistence. It
-does not require Docker.
+service on loopback, exercises health, auth, server registration, one-time
+enrollment, credential rotation/revocation, restarts it against the same data
+directory, and verifies instance-ID, session, and server-management
+persistence. It does not require Docker.
 
 ## Containers
 
@@ -165,6 +247,7 @@ internal/config/      Environment configuration and validation
 internal/database/    SQLite connection and embedded migrations
 internal/health/      Liveness/readiness HTTP handlers
 internal/auth/        Password hashing, administrator, sessions
+internal/servermgmt/  Server groups, registration, enrollment, credentials
 internal/httpapi/     Router, JSON API, cookie and CSRF controls
 internal/storage/     Persistent directory probe and instance ID
 test/smoke/           Local end-to-end smoke test (build tag: smoke)

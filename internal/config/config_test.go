@@ -38,6 +38,9 @@ func TestLoadFromDefaults(t *testing.T) {
 	if !cfg.SecureCookies {
 		t.Error("SecureCookies = false, want secure default")
 	}
+	if cfg.EnrollmentTTL != DefaultEnrollmentTTL {
+		t.Errorf("EnrollmentTTL = %v, want %v", cfg.EnrollmentTTL, DefaultEnrollmentTTL)
+	}
 	if !strings.HasPrefix(cfg.ListenAddr, "127.0.0.1:") {
 		t.Errorf("default ListenAddr %q is not loopback-only", cfg.ListenAddr)
 	}
@@ -51,6 +54,7 @@ func TestLoadFromOverrides(t *testing.T) {
 		"SHUTDOWN_TIMEOUT":      "25s",
 		"SESSION_TTL":           "2h",
 		"SESSION_COOKIE_SECURE": "false",
+		"ENROLLMENT_TTL":        "30m",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom() error = %v", err)
@@ -74,6 +78,9 @@ func TestLoadFromOverrides(t *testing.T) {
 	if cfg.SecureCookies {
 		t.Error("SecureCookies = true, want false from override")
 	}
+	if cfg.EnrollmentTTL != 30*time.Minute {
+		t.Errorf("EnrollmentTTL = %v", cfg.EnrollmentTTL)
+	}
 }
 
 func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
@@ -84,6 +91,7 @@ func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
 		"SHUTDOWN_TIMEOUT":      " ",
 		"SESSION_TTL":           "",
 		"SESSION_COOKIE_SECURE": " ",
+		"ENROLLMENT_TTL":        "",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom() error = %v", err)
@@ -96,6 +104,9 @@ func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
 	}
 	if cfg.SessionTTL != DefaultSessionTTL || !cfg.SecureCookies {
 		t.Errorf("session defaults not applied: %+v", cfg)
+	}
+	if cfg.EnrollmentTTL != DefaultEnrollmentTTL {
+		t.Errorf("EnrollmentTTL = %v, want default", cfg.EnrollmentTTL)
 	}
 }
 
@@ -150,6 +161,19 @@ func TestLoadFromInvalidSecureCookieValue(t *testing.T) {
 	_, err := LoadFrom(lookupFrom(map[string]string{"SESSION_COOKIE_SECURE": "sometimes"}))
 	if err == nil {
 		t.Fatal("LoadFrom() with invalid SESSION_COOKIE_SECURE returned no error")
+	}
+}
+
+func TestLoadFromInvalidEnrollmentTTL(t *testing.T) {
+	tests := []string{"soon", "0s", "30s", "25h"}
+
+	for _, value := range tests {
+		t.Run(value, func(t *testing.T) {
+			_, err := LoadFrom(lookupFrom(map[string]string{"ENROLLMENT_TTL": value}))
+			if err == nil {
+				t.Fatalf("LoadFrom() with ENROLLMENT_TTL=%q returned no error", value)
+			}
+		})
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"configtwin/internal/auth"
+	"configtwin/internal/servermgmt"
 )
 
 const (
@@ -28,6 +29,7 @@ const (
 type Options struct {
 	Health        http.Handler
 	Auth          *auth.Service
+	Servers       *servermgmt.Service
 	Logger        *slog.Logger
 	SecureCookies bool
 }
@@ -35,6 +37,7 @@ type Options struct {
 type handler struct {
 	health        http.Handler
 	auth          *auth.Service
+	servers       *servermgmt.Service
 	logger        *slog.Logger
 	secureCookies bool
 }
@@ -64,6 +67,9 @@ func New(options Options) (http.Handler, error) {
 	if options.Auth == nil {
 		return nil, fmt.Errorf("httpapi: auth service is required")
 	}
+	if options.Servers == nil {
+		return nil, fmt.Errorf("httpapi: server management service is required")
+	}
 
 	logger := options.Logger
 	if logger == nil {
@@ -73,6 +79,7 @@ func New(options Options) (http.Handler, error) {
 	h := &handler{
 		health:        options.Health,
 		auth:          options.Auth,
+		servers:       options.Servers,
 		logger:        logger,
 		secureCookies: options.SecureCookies,
 	}
@@ -83,6 +90,26 @@ func New(options Options) (http.Handler, error) {
 	mux.HandleFunc("POST /api/v1/auth/login", h.login)
 	mux.HandleFunc("GET /api/v1/auth/session", h.session)
 	mux.HandleFunc("POST /api/v1/auth/logout", h.logout)
+
+	mux.Handle("POST /api/v1/server-groups", h.requireAdmin(h.createServerGroup))
+	mux.Handle("GET /api/v1/server-groups", h.requireAdmin(h.listServerGroups))
+	mux.Handle("GET /api/v1/server-groups/{id}", h.requireAdmin(h.getServerGroup))
+	mux.Handle("PATCH /api/v1/server-groups/{id}", h.requireAdmin(h.updateServerGroup))
+	mux.Handle("DELETE /api/v1/server-groups/{id}", h.requireAdmin(h.deleteServerGroup))
+
+	mux.Handle("POST /api/v1/servers", h.requireAdmin(h.createServer))
+	mux.Handle("GET /api/v1/servers", h.requireAdmin(h.listServers))
+	mux.Handle("GET /api/v1/servers/{id}", h.requireAdmin(h.getServer))
+	mux.Handle("PATCH /api/v1/servers/{id}", h.requireAdmin(h.updateServer))
+	mux.Handle("DELETE /api/v1/servers/{id}", h.requireAdmin(h.deleteServer))
+	mux.Handle("POST /api/v1/servers/{id}/enrollment-tokens", h.requireAdmin(h.createEnrollmentToken))
+	mux.Handle("GET /api/v1/servers/{id}/credentials", h.requireAdmin(h.listServerCredentials))
+	mux.Handle("POST /api/v1/servers/{id}/credentials", h.requireAdmin(h.issueServerCredential))
+
+	mux.HandleFunc("POST /api/v1/enrollments/redeem", h.redeemEnrollment)
+
+	mux.Handle("POST /api/v1/credentials/{id}/rotate", h.requireAdmin(h.rotateCredential))
+	mux.Handle("POST /api/v1/credentials/{id}/revoke", h.requireAdmin(h.revokeCredential))
 
 	return securityHeaders(sameOrigin(mux)), nil
 }

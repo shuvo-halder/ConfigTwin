@@ -19,6 +19,7 @@ import (
 	"configtwin/internal/database"
 	"configtwin/internal/health"
 	"configtwin/internal/httpapi"
+	"configtwin/internal/servermgmt"
 )
 
 const (
@@ -36,6 +37,7 @@ type fixture struct {
 	server  *httptest.Server
 	handler http.Handler
 	service *auth.Service
+	servers *servermgmt.Service
 	db      *database.DB
 	client  *http.Client
 }
@@ -63,6 +65,11 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 		t.Fatalf("auth.NewService() error = %v", err)
 	}
 
+	serverService, err := servermgmt.NewService(db.SQL(), 15*time.Minute)
+	if err != nil {
+		t.Fatalf("servermgmt.NewService() error = %v", err)
+	}
+
 	healthHandler, err := health.New(health.Options{
 		Service:    "configtwin-test",
 		Version:    "test",
@@ -76,6 +83,7 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 	handler, err := httpapi.New(httpapi.Options{
 		Health:        healthHandler,
 		Auth:          service,
+		Servers:       serverService,
 		SecureCookies: options.secureCookies,
 	})
 	if err != nil {
@@ -94,6 +102,7 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 		server:  server,
 		handler: handler,
 		service: service,
+		servers: serverService,
 		db:      db,
 		client:  &http.Client{Jar: jar, Timeout: 5 * time.Second},
 	}

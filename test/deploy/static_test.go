@@ -89,6 +89,22 @@ func TestMigrationsDoNotSeedDefaultAccounts(t *testing.T) {
 	}
 }
 
+func TestServerManagementMigrationStoresOnlyHashes(t *testing.T) {
+	content := repoFile(t, filepath.Join("internal", "database", "migrations", "0002_server_management.sql"))
+	upper := strings.ToUpper(content)
+
+	for _, required := range []string{"TOKEN_HASH", "CREDENTIAL_HASH"} {
+		if !strings.Contains(upper, required) {
+			t.Errorf("server management migration is missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"INSERT INTO", "TOKEN TEXT", "CREDENTIAL TEXT", "SECRET TEXT"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("server management migration must not contain %q", forbidden)
+		}
+	}
+}
+
 func TestDockerfileRunsAsNonRootWithHealthcheck(t *testing.T) {
 	content := repoFile(t, "Dockerfile")
 
