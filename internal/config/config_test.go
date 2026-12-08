@@ -41,6 +41,9 @@ func TestLoadFromDefaults(t *testing.T) {
 	if cfg.EnrollmentTTL != DefaultEnrollmentTTL {
 		t.Errorf("EnrollmentTTL = %v, want %v", cfg.EnrollmentTTL, DefaultEnrollmentTTL)
 	}
+	if cfg.AgentOfflineThreshold != DefaultAgentOfflineThreshold {
+		t.Errorf("AgentOfflineThreshold = %v, want %v", cfg.AgentOfflineThreshold, DefaultAgentOfflineThreshold)
+	}
 	if !strings.HasPrefix(cfg.ListenAddr, "127.0.0.1:") {
 		t.Errorf("default ListenAddr %q is not loopback-only", cfg.ListenAddr)
 	}
@@ -48,13 +51,14 @@ func TestLoadFromDefaults(t *testing.T) {
 
 func TestLoadFromOverrides(t *testing.T) {
 	cfg, err := LoadFrom(lookupFrom(map[string]string{
-		"LISTEN_ADDR":           "0.0.0.0:9090",
-		"DATA_DIR":              "/var/lib/configtwin",
-		"DB_PATH":               "/srv/configtwin/state.db",
-		"SHUTDOWN_TIMEOUT":      "25s",
-		"SESSION_TTL":           "2h",
-		"SESSION_COOKIE_SECURE": "false",
-		"ENROLLMENT_TTL":        "30m",
+		"LISTEN_ADDR":             "0.0.0.0:9090",
+		"DATA_DIR":                "/var/lib/configtwin",
+		"DB_PATH":                 "/srv/configtwin/state.db",
+		"SHUTDOWN_TIMEOUT":        "25s",
+		"SESSION_TTL":             "2h",
+		"SESSION_COOKIE_SECURE":   "false",
+		"ENROLLMENT_TTL":          "30m",
+		"AGENT_OFFLINE_THRESHOLD": "300s",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom() error = %v", err)
@@ -81,17 +85,21 @@ func TestLoadFromOverrides(t *testing.T) {
 	if cfg.EnrollmentTTL != 30*time.Minute {
 		t.Errorf("EnrollmentTTL = %v", cfg.EnrollmentTTL)
 	}
+	if cfg.AgentOfflineThreshold != 300*time.Second {
+		t.Errorf("AgentOfflineThreshold = %v", cfg.AgentOfflineThreshold)
+	}
 }
 
 func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
 	cfg, err := LoadFrom(lookupFrom(map[string]string{
-		"LISTEN_ADDR":           "   ",
-		"DATA_DIR":              "",
-		"DB_PATH":               "\t",
-		"SHUTDOWN_TIMEOUT":      " ",
-		"SESSION_TTL":           "",
-		"SESSION_COOKIE_SECURE": " ",
-		"ENROLLMENT_TTL":        "",
+		"LISTEN_ADDR":             "   ",
+		"DATA_DIR":                "",
+		"DB_PATH":                 "\t",
+		"SHUTDOWN_TIMEOUT":        " ",
+		"SESSION_TTL":             "",
+		"SESSION_COOKIE_SECURE":   " ",
+		"ENROLLMENT_TTL":          "",
+		"AGENT_OFFLINE_THRESHOLD": "",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom() error = %v", err)
@@ -107,6 +115,9 @@ func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
 	}
 	if cfg.EnrollmentTTL != DefaultEnrollmentTTL {
 		t.Errorf("EnrollmentTTL = %v, want default", cfg.EnrollmentTTL)
+	}
+	if cfg.AgentOfflineThreshold != DefaultAgentOfflineThreshold {
+		t.Errorf("AgentOfflineThreshold = %v, want default", cfg.AgentOfflineThreshold)
 	}
 }
 
@@ -172,6 +183,19 @@ func TestLoadFromInvalidEnrollmentTTL(t *testing.T) {
 			_, err := LoadFrom(lookupFrom(map[string]string{"ENROLLMENT_TTL": value}))
 			if err == nil {
 				t.Fatalf("LoadFrom() with ENROLLMENT_TTL=%q returned no error", value)
+			}
+		})
+	}
+}
+
+func TestLoadFromInvalidAgentOfflineThreshold(t *testing.T) {
+	tests := []string{"soon", "0s", "10s", "25h"}
+
+	for _, value := range tests {
+		t.Run(value, func(t *testing.T) {
+			_, err := LoadFrom(lookupFrom(map[string]string{"AGENT_OFFLINE_THRESHOLD": value}))
+			if err == nil {
+				t.Fatalf("LoadFrom() with AGENT_OFFLINE_THRESHOLD=%q returned no error", value)
 			}
 		})
 	}

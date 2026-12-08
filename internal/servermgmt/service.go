@@ -37,6 +37,7 @@ var (
 	ErrConflict          = errors.New("servermgmt: name already exists")
 	ErrInvalidInput      = errors.New("servermgmt: invalid input")
 	ErrInvalidScope      = errors.New("servermgmt: invalid scope")
+	ErrInvalidCredential = errors.New("servermgmt: invalid or revoked credential")
 	ErrEnrollmentInvalid = errors.New("servermgmt: enrollment token is invalid or expired")
 	ErrCredentialRevoked = errors.New("servermgmt: credential is already revoked")
 )
@@ -52,12 +53,17 @@ type Group struct {
 
 // Server is a registered server. GroupID is nil when the server is ungrouped.
 type Server struct {
-	ID          string
-	Name        string
-	GroupID     *string
-	Description string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID           string
+	Name         string
+	GroupID      *string
+	Description  string
+	AgentVersion string
+	Hostname     string
+	OS           string
+	Arch         string
+	LastSeenAt   *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // EnrollmentToken is a single-use, expiring token that can be redeemed for a
@@ -291,7 +297,8 @@ func (s *Service) CreateServer(ctx context.Context, name, description string, gr
 // ListServers returns all registered servers ordered by name.
 func (s *Service) ListServers(ctx context.Context) ([]Server, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, group_id, description, created_at, updated_at
+		SELECT id, name, group_id, description, agent_version, hostname, os, arch,
+		       last_seen_at, created_at, updated_at
 		FROM servers
 		ORDER BY name COLLATE NOCASE
 	`)
@@ -317,7 +324,8 @@ func (s *Service) ListServers(ctx context.Context) ([]Server, error) {
 // GetServer returns a server by identifier.
 func (s *Service) GetServer(ctx context.Context, id string) (Server, error) {
 	server, err := scanServer(s.db.QueryRowContext(ctx, `
-		SELECT id, name, group_id, description, created_at, updated_at
+		SELECT id, name, group_id, description, agent_version, hostname, os, arch,
+		       last_seen_at, created_at, updated_at
 		FROM servers
 		WHERE id = ?
 	`, id))
@@ -474,7 +482,8 @@ func (s *Service) RedeemEnrollment(ctx context.Context, rawToken string) (Redemp
 	}
 
 	server, err := scanServer(tx.QueryRowContext(ctx, `
-		SELECT id, name, group_id, description, created_at, updated_at
+		SELECT id, name, group_id, description, agent_version, hostname, os, arch,
+		       last_seen_at, created_at, updated_at
 		FROM servers
 		WHERE id = ?
 	`, token.ServerID))
@@ -543,6 +552,71 @@ func (s *Service) ListCredentials(ctx context.Context, serverID string) ([]Crede
 		return nil, fmt.Errorf("servermgmt: iterate credentials: %w", err)
 	}
 	return credentials, nil
+}
+
+// AuthenticateCredential validates a bearer credential secret and returns the
+// server it is bound to. Unknown, revoked, or missing credentials all return
+// ErrInvalidCredential so callers cannot distinguish them.
+func (s *Service) AuthenticateCredential(ctx context.Context, secret string) (Server, error) {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return Server{}, ErrInvalidCredential
+	}
+
+	var serverID string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT server_id
+		FROM server_credentials
+		WHERE credential_hash = ? AND revoked_at IS NULL
+	`, hashToken(secret)).Scan(&serverID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Server{}, ErrInvalidCredential
+	}
+	if err != nil {
+		return Server{}, fmt.Errorf("servermgmt: look up credential: %w", err)
+	}
+
+	server, err := s.GetServer(ctx, serverID)
+	if err != nil {
+		return Server{}, ErrInvalidCredential
+	}
+	return server, nil
+}
+
+// RecordHeartbeat records one heartbeat for a server and refreshes its agent
+// metadata and last-seen time. A duplicate report_id is ignored idempotently,
+// while the server's last_seen_at is still refreshed.
+func (s *Service) RecordHeartbeat(ctx context.Context, serverID, reportID, agentVersion, hostname, os, arch string) error {
+	if strings.TrimSpace(serverID) == "" || strings.TrimSpace(reportID) == "" {
+		return ErrInvalidInput
+	}
+	if _, err := s.GetServer(ctx, serverID); err != nil {
+		return err
+	}
+
+	id, err := randomHex(16)
+	if err != nil {
+		return fmt.Errorf("servermgmt: generate heartbeat id: %w", err)
+	}
+	now := s.now().UTC()
+
+	// INSERT OR IGNORE makes duplicate report_ids idempotent: the heartbeat
+	// row is recorded once, but the server is still refreshed below.
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO server_heartbeats (id, server_id, report_id, agent_version, hostname, os, arch, received_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, serverID, reportID, agentVersion, hostname, os, arch, now.Unix()); err != nil {
+		return fmt.Errorf("servermgmt: record heartbeat: %w", err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE servers
+		SET agent_version = ?, hostname = ?, os = ?, arch = ?, last_seen_at = ?, updated_at = ?
+		WHERE id = ?
+	`, agentVersion, hostname, os, arch, now.Unix(), now.Unix(), serverID); err != nil {
+		return fmt.Errorf("servermgmt: refresh server metadata: %w", err)
+	}
+	return nil
 }
 
 // RotateCredential revokes an active credential and issues a replacement with
@@ -712,13 +786,28 @@ func scanServer(scanner rowScanner) (Server, error) {
 	var (
 		server               Server
 		groupID              sql.NullString
+		agentVersion         sql.NullString
+		hostname             sql.NullString
+		os                   sql.NullString
+		arch                 sql.NullString
+		lastSeenAt           sql.NullInt64
 		createdAt, updatedAt int64
 	)
-	if err := scanner.Scan(&server.ID, &server.Name, &groupID, &server.Description, &createdAt, &updatedAt); err != nil {
+	if err := scanner.Scan(&server.ID, &server.Name, &groupID, &server.Description,
+		&agentVersion, &hostname, &os, &arch, &lastSeenAt, &createdAt, &updatedAt,
+	); err != nil {
 		return Server{}, err
 	}
 	if groupID.Valid {
 		server.GroupID = &groupID.String
+	}
+	server.AgentVersion = agentVersion.String
+	server.Hostname = hostname.String
+	server.OS = os.String
+	server.Arch = arch.String
+	if lastSeenAt.Valid {
+		seen := time.Unix(lastSeenAt.Int64, 0).UTC()
+		server.LastSeenAt = &seen
 	}
 	server.CreatedAt = time.Unix(createdAt, 0).UTC()
 	server.UpdatedAt = time.Unix(updatedAt, 0).UTC()

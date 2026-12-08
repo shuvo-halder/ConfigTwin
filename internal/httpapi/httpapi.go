@@ -32,21 +32,23 @@ const (
 
 // Options configures the HTTP API.
 type Options struct {
-	Health        http.Handler
-	Auth          *auth.Service
-	Servers       *servermgmt.Service
-	Audit         *audit.Service
-	Logger        *slog.Logger
-	SecureCookies bool
+	Health                http.Handler
+	Auth                  *auth.Service
+	Servers               *servermgmt.Service
+	Audit                 *audit.Service
+	Logger                *slog.Logger
+	SecureCookies         bool
+	AgentOfflineThreshold time.Duration
 }
 
 type handler struct {
-	health        http.Handler
-	auth          *auth.Service
-	servers       *servermgmt.Service
-	audit         *audit.Service
-	logger        *slog.Logger
-	secureCookies bool
+	health                http.Handler
+	auth                  *auth.Service
+	servers               *servermgmt.Service
+	audit                 *audit.Service
+	logger                *slog.Logger
+	secureCookies         bool
+	agentOfflineThreshold time.Duration
 }
 
 type contextKey int
@@ -91,12 +93,13 @@ func New(options Options) (http.Handler, error) {
 	}
 
 	h := &handler{
-		health:        options.Health,
-		auth:          options.Auth,
-		servers:       options.Servers,
-		audit:         options.Audit,
-		logger:        logger,
-		secureCookies: options.SecureCookies,
+		health:                options.Health,
+		auth:                  options.Auth,
+		servers:               options.Servers,
+		audit:                 options.Audit,
+		logger:                logger,
+		secureCookies:         options.SecureCookies,
+		agentOfflineThreshold: options.AgentOfflineThreshold,
 	}
 
 	router := chi.NewRouter()
@@ -125,6 +128,10 @@ func New(options Options) (http.Handler, error) {
 
 	router.Post("/api/v1/credentials/{id}/rotate", h.requireAdmin(h.rotateCredential))
 	router.Post("/api/v1/credentials/{id}/revoke", h.requireAdmin(h.revokeCredential))
+
+	// Agent heartbeat is authenticated solely by a bearer server credential,
+	// not by an administrator session.
+	router.Post("/api/v1/agent/heartbeat", h.heartbeat)
 
 	return securityHeaders(sameOrigin(router)), nil
 }

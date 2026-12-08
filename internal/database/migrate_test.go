@@ -20,8 +20,8 @@ func TestMigrateFreshAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
-	if len(applied) != 3 || applied[0] != 1 || applied[1] != 2 || applied[2] != 3 {
-		t.Fatalf("applied = %v, want [1 2 3]", applied)
+	if len(applied) != 4 || applied[0] != 1 || applied[1] != 2 || applied[2] != 3 || applied[3] != 4 {
+		t.Fatalf("applied = %v, want [1 2 3 4]", applied)
 	}
 
 	again, err := Migrate(ctx, db)

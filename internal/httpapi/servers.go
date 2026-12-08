@@ -3,8 +3,11 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 
@@ -57,12 +60,18 @@ type groupResponse struct {
 }
 
 type serverResponse struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	GroupID     *string   `json:"group_id,omitempty"`
-	Description string    `json:"description"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	GroupID      *string    `json:"group_id,omitempty"`
+	Description  string     `json:"description"`
+	AgentVersion string     `json:"agent_version,omitempty"`
+	Hostname     string     `json:"hostname,omitempty"`
+	OS           string     `json:"os,omitempty"`
+	Arch         string     `json:"arch,omitempty"`
+	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
+	Online       bool       `json:"online"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type enrollmentTokenResponse struct {
@@ -196,7 +205,7 @@ func (h *handler) createServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordAudit(r, "", audit.ActionServerCreate, "server", server.ID, map[string]any{"group_id": server.GroupID})
-	writeJSON(w, http.StatusCreated, toServerResponse(server))
+	writeJSON(w, http.StatusCreated, toServerResponse(server, h.agentOfflineThreshold))
 }
 
 func (h *handler) listServers(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +217,7 @@ func (h *handler) listServers(w http.ResponseWriter, r *http.Request) {
 
 	response := make([]serverResponse, 0, len(servers))
 	for _, server := range servers {
-		response = append(response, toServerResponse(server))
+		response = append(response, toServerResponse(server, h.agentOfflineThreshold))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": response})
 }
@@ -219,7 +228,7 @@ func (h *handler) getServer(w http.ResponseWriter, r *http.Request) {
 		h.writeServerError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toServerResponse(server))
+	writeJSON(w, http.StatusOK, toServerResponse(server, h.agentOfflineThreshold))
 }
 
 func (h *handler) updateServer(w http.ResponseWriter, r *http.Request) {
@@ -258,7 +267,7 @@ func (h *handler) updateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordAudit(r, "", audit.ActionServerUpdate, "server", server.ID, map[string]any{"group_id": server.GroupID})
-	writeJSON(w, http.StatusOK, toServerResponse(server))
+	writeJSON(w, http.StatusOK, toServerResponse(server, h.agentOfflineThreshold))
 }
 
 func (h *handler) deleteServer(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +321,7 @@ func (h *handler) redeemEnrollment(w http.ResponseWriter, r *http.Request) {
 		"credential_id": redemption.Credential.ID,
 	})
 	writeJSON(w, http.StatusCreated, redemptionResponse{
-		Server:     toServerResponse(redemption.Server),
+		Server:     toServerResponse(redemption.Server, h.agentOfflineThreshold),
 		Credential: toCredentialResponse(redemption.Credential),
 		Secret:     redemption.CredentialSecret,
 	})
@@ -380,6 +389,115 @@ func (h *handler) revokeCredential(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// heartbeatRequest is the agent heartbeat payload. Only agent-reported,
+// non-sensitive metadata is accepted.
+type heartbeatRequest struct {
+	ReportID     string `json:"report_id"`
+	AgentVersion string `json:"agent_version"`
+	Hostname     string `json:"hostname"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	SentAt       int64  `json:"sent_at"`
+}
+
+const (
+	maxHeartbeatBody    = 8 * 1024
+	maxReportIDLength   = 128
+	maxAgentFieldLength = 256
+)
+
+// heartbeat records an agent heartbeat. It is authenticated solely by a bearer
+// server credential carried in the Authorization header; the server identity is
+// bound to the credential and never trusted from the request body.
+func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
+	server, ok := h.authenticateBearer(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	if !hasJSONContentType(r.Header.Get("Content-Type")) {
+		writeError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxHeartbeatBody)
+	var request heartbeatRequest
+	if err := decodeJSON(r.Body, &request); err != nil {
+		var maxBytes *http.MaxBytesError
+		if errors.As(err, &maxBytes) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+		}
+		return
+	}
+
+	if err := validateHeartbeat(request); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.servers.RecordHeartbeat(r.Context(), server.ID, request.ReportID,
+		request.AgentVersion, request.Hostname, request.OS, request.Arch); err != nil {
+		h.writeServerError(w, err)
+		return
+	}
+
+	h.recordAudit(r, "", audit.ActionAgentHeartbeat, "server", server.ID, map[string]any{
+		"agent_version": request.AgentVersion,
+		"report_id":     request.ReportID,
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// authenticateBearer extracts a Bearer secret from the Authorization header and
+// binds it to a server. Any missing, malformed, unknown, or revoked credential
+// results in the same false result.
+func (h *handler) authenticateBearer(r *http.Request) (servermgmt.Server, bool) {
+	const bearerPrefix = "Bearer "
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, bearerPrefix) {
+		return servermgmt.Server{}, false
+	}
+	secret := strings.TrimSpace(auth[len(bearerPrefix):])
+	server, err := h.servers.AuthenticateCredential(r.Context(), secret)
+	if err != nil {
+		return servermgmt.Server{}, false
+	}
+	return server, true
+}
+
+func validateHeartbeat(request heartbeatRequest) error {
+	if strings.TrimSpace(request.ReportID) == "" || len(request.ReportID) > maxReportIDLength {
+		return fmt.Errorf("invalid report_id")
+	}
+	for _, r := range request.ReportID {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("invalid report_id")
+		}
+	}
+	for _, field := range []struct {
+		value string
+		name  string
+	}{
+		{request.AgentVersion, "agent_version"},
+		{request.Hostname, "hostname"},
+		{request.OS, "os"},
+		{request.Arch, "arch"},
+	} {
+		if len(field.value) > maxAgentFieldLength {
+			return fmt.Errorf("invalid %s", field.name)
+		}
+		for _, r := range field.value {
+			if unicode.IsControl(r) {
+				return fmt.Errorf("invalid %s", field.name)
+			}
+		}
+	}
+	return nil
+}
+
 func (h *handler) decodeBody(w http.ResponseWriter, r *http.Request, target any) bool {
 	if !hasJSONContentType(r.Header.Get("Content-Type")) {
 		writeError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
@@ -429,14 +547,24 @@ func toGroupResponse(group servermgmt.Group) groupResponse {
 	}
 }
 
-func toServerResponse(server servermgmt.Server) serverResponse {
+func toServerResponse(server servermgmt.Server, offlineThreshold time.Duration) serverResponse {
+	online := false
+	if server.LastSeenAt != nil {
+		online = time.Now().UTC().Sub(*server.LastSeenAt) <= offlineThreshold
+	}
 	return serverResponse{
-		ID:          server.ID,
-		Name:        server.Name,
-		GroupID:     server.GroupID,
-		Description: server.Description,
-		CreatedAt:   server.CreatedAt,
-		UpdatedAt:   server.UpdatedAt,
+		ID:           server.ID,
+		Name:         server.Name,
+		GroupID:      server.GroupID,
+		Description:  server.Description,
+		AgentVersion: server.AgentVersion,
+		Hostname:     server.Hostname,
+		OS:           server.OS,
+		Arch:         server.Arch,
+		LastSeenAt:   server.LastSeenAt,
+		Online:       online,
+		CreatedAt:    server.CreatedAt,
+		UpdatedAt:    server.UpdatedAt,
 	}
 }
 

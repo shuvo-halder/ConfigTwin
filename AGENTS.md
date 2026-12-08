@@ -2,14 +2,16 @@
 
 ## Current state
 
-The repository is at **Phase 02.5 — Baseline, Stack Alignment & Audit
-Foundation**. It contains the Phase 00 deployment foundation, Phase 01
-authentication/sessions, Phase 02 server registration, groups, one-time
-enrollment, and scoped credential management, plus the Phase 02.5 Chi router,
-Argon2id password hashing, and append-only audit logging. It does not implement
-configuration collection/comparison, an agent, a UI, notifications, or later
-phases. Phases 03–13 are defined in `docs/ROADMAP.md` but must not be implemented
-without an explicit instruction and a roadmap update.
+The repository is at **Phase 03 — Linux Agent, Heartbeat & Online/Offline**. It
+contains the Phase 00 deployment foundation, Phase 01 authentication/sessions,
+Phase 02 server registration, groups, one-time enrollment, and scoped credential
+management, plus Phase 02.5 (Chi router, Argon2id hashing, audit logging). Phase
+03 adds a least-privilege `cmd/configtwin-agent`, bearer-credential heartbeat
+authentication, server agent metadata and `last_seen_at`, a `server_heartbeats`
+history table, and computed online/offline status. It does not implement
+configuration collection/comparison, drift detection, a UI, notifications, or
+later phases. Phases 04–13 are defined in `docs/ROADMAP.md` but must not be
+implemented without an explicit instruction and a roadmap update.
 
 ## Commands
 
@@ -26,11 +28,14 @@ without an explicit instruction and a roadmap update.
 
 Defaults: `LISTEN_ADDR=127.0.0.1:8080`, `DATA_DIR=./data`,
 `DB_PATH=./data/configtwin.db`, `SHUTDOWN_TIMEOUT=10s`,
-`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`, `ENROLLMENT_TTL=15m`.
+`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`, `ENROLLMENT_TTL=15m`,
+`AGENT_OFFLINE_THRESHOLD=120s`.
 
 ## Layout
 
-- `cmd/healthsvc` — process wiring, flags, graceful shutdown, healthcheck mode.
+- `cmd/healthsvc` — service entrypoint, admin bootstrap, healthcheck mode.
+- `cmd/configtwin-agent` — agent: enrollment, protected credential storage,
+  heartbeat loop with backoff and graceful shutdown.
 - `internal/config` — environment parsing and validation.
 - `internal/database` — SQLite connection, embedded migrations, checksums.
 - `internal/health` — HTTP handlers and response/security headers.
@@ -157,6 +162,30 @@ own review and tests:
   redemption, and credential issue/rotate/revoke write audit rows.
 - Audit metadata never contains passwords, hashes, raw tokens, or credential
   secrets, and is not exposed over HTTP.
+- Unit tests, vet, formatting, the local smoke test, and a `CGO_ENABLED=0` build
+  pass.
+- `docs/PROGRESS.md` records actual results and unresolved issues, including
+  that container verification remains pending until Docker is available.
+
+## Phase 03 definition of done
+
+- Migration 0004 adds agent metadata columns to `servers` and a
+  `server_heartbeats` table with a unique `report_id` index.
+- `cmd/configtwin-agent` enrolls via the existing token redemption endpoint,
+  stores its credential in a `0600` file atomically, and never logs or prints
+  the token or secret.
+- Heartbeats authenticate solely by bearer server credential (`Authorization:
+  Bearer`); server identity is credential-bound and never trusted from the body.
+- The agent reports only agent version, hostname, OS, architecture, report ID,
+  and heartbeat time; no extra host data.
+- `POST /api/v1/agent/heartbeat` validates and bounds the body, rejects
+  unknown/revoked/missing credentials generically, and ignores duplicate
+  `report_id`s idempotently.
+- Online/offline status is computed from `last_seen_at` and
+  `AGENT_OFFLINE_THRESHOLD`; heartbeats refresh server metadata and last-seen.
+- Linux amd64/arm64 binaries build with `CGO_ENABLED=0`; heartbeat loop uses
+  bounded exponential backoff with jitter and graceful shutdown on SIGINT/
+  SIGTERM.
 - Unit tests, vet, formatting, the local smoke test, and a `CGO_ENABLED=0` build
   pass.
 - `docs/PROGRESS.md` records actual results and unresolved issues, including

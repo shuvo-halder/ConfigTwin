@@ -466,3 +466,90 @@ func TestNewServiceValidation(t *testing.T) {
 		t.Error("NewService() with zero TTL returned no error")
 	}
 }
+
+func TestAuthenticateCredential(t *testing.T) {
+	service, db := newTestService(t)
+	ctx := context.Background()
+
+	server := mustCreateServer(t, service, "web-1", nil)
+	secret, credential, err := service.IssueCredential(ctx, server.ID, ScopeConfigRead)
+	if err != nil {
+		t.Fatalf("IssueCredential() error = %v", err)
+	}
+
+	got, err := service.AuthenticateCredential(ctx, secret)
+	if err != nil {
+		t.Fatalf("AuthenticateCredential() error = %v", err)
+	}
+	if got.ID != server.ID {
+		t.Errorf("authenticated server ID = %q, want %q", got.ID, server.ID)
+	}
+
+	for _, bad := range []string{"wrong-secret", "", "   "} {
+		if _, err := service.AuthenticateCredential(ctx, bad); !errors.Is(err, ErrInvalidCredential) {
+			t.Errorf("AuthenticateCredential(%q) error = %v, want ErrInvalidCredential", bad, err)
+		}
+	}
+
+	// A revoked credential must not authenticate.
+	if err := service.RevokeCredential(ctx, credential.ID); err != nil {
+		t.Fatalf("RevokeCredential() error = %v", err)
+	}
+	if _, err := service.AuthenticateCredential(ctx, secret); !errors.Is(err, ErrInvalidCredential) {
+		t.Errorf("AuthenticateCredential(revoked) error = %v, want ErrInvalidCredential", err)
+	}
+
+	// Raw secret must not be stored.
+	var count int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM server_credentials WHERE credential_hash = ?`, secret).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Error("raw credential secret is stored in the database")
+	}
+}
+
+func TestRecordHeartbeat(t *testing.T) {
+	service, db := newTestService(t)
+	ctx := context.Background()
+
+	server := mustCreateServer(t, service, "web-1", nil)
+
+	if err := service.RecordHeartbeat(ctx, server.ID, "report-1", "1.0.0", "host", "linux", "amd64"); err != nil {
+		t.Fatalf("RecordHeartbeat() error = %v", err)
+	}
+
+	// Duplicate report_id is idempotent.
+	if err := service.RecordHeartbeat(ctx, server.ID, "report-1", "1.0.0", "host", "linux", "amd64"); err != nil {
+		t.Fatalf("second RecordHeartbeat() error = %v", err)
+	}
+
+	got, err := service.GetServer(ctx, server.ID)
+	if err != nil {
+		t.Fatalf("GetServer() error = %v", err)
+	}
+	if got.LastSeenAt == nil {
+		t.Error("LastSeenAt was not set after heartbeat")
+	}
+	if got.AgentVersion != "1.0.0" || got.Hostname != "host" || got.OS != "linux" || got.Arch != "amd64" {
+		t.Errorf("agent metadata = %+v", got)
+	}
+
+	var heartbeatCount int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM server_heartbeats WHERE report_id = ?`, "report-1").Scan(&heartbeatCount); err != nil {
+		t.Fatal(err)
+	}
+	if heartbeatCount != 1 {
+		t.Errorf("heartbeat rows = %d, want 1", heartbeatCount)
+	}
+
+	if err := service.RecordHeartbeat(ctx, "missing", "report-2", "1.0.0", "host", "linux", "amd64"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RecordHeartbeat(missing server) error = %v, want ErrNotFound", err)
+	}
+	if err := service.RecordHeartbeat(ctx, "", "report-2", "1.0.0", "host", "linux", "amd64"); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("RecordHeartbeat(empty server) error = %v, want ErrInvalidInput", err)
+	}
+	if err := service.RecordHeartbeat(ctx, server.ID, "", "1.0.0", "host", "linux", "amd64"); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("RecordHeartbeat(empty report) error = %v, want ErrInvalidInput", err)
+	}
+}

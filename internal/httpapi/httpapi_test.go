@@ -87,11 +87,12 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 	}
 
 	handler, err := httpapi.New(httpapi.Options{
-		Health:        healthHandler,
-		Auth:          service,
-		Servers:       serverService,
-		Audit:         auditService,
-		SecureCookies: options.secureCookies,
+		Health:                healthHandler,
+		Auth:                  service,
+		Servers:               serverService,
+		Audit:                 auditService,
+		SecureCookies:         options.secureCookies,
+		AgentOfflineThreshold: 120 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("httpapi.New() error = %v", err)

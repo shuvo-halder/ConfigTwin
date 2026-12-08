@@ -29,6 +29,9 @@ const (
 	// DefaultEnrollmentTTL is the lifetime of a one-time server enrollment
 	// token.
 	DefaultEnrollmentTTL = 15 * time.Minute
+	// DefaultAgentOfflineThreshold is the idle time after which an agent is
+	// considered offline.
+	DefaultAgentOfflineThreshold = 120 * time.Second
 
 	// MinSessionTTL and MaxSessionTTL bound the session lifetime.
 	MinSessionTTL = 5 * time.Minute
@@ -36,17 +39,22 @@ const (
 	// MinEnrollmentTTL and MaxEnrollmentTTL bound enrollment-token lifetime.
 	MinEnrollmentTTL = time.Minute
 	MaxEnrollmentTTL = 24 * time.Hour
+	// MinAgentOfflineThreshold and MaxAgentOfflineThreshold bound the offline
+	// threshold.
+	MinAgentOfflineThreshold = 30 * time.Second
+	MaxAgentOfflineThreshold = 24 * time.Hour
 )
 
 // Config is the runtime configuration for the service.
 type Config struct {
-	ListenAddr      string
-	DataDir         string
-	DBPath          string
-	ShutdownTimeout time.Duration
-	SessionTTL      time.Duration
-	SecureCookies   bool
-	EnrollmentTTL   time.Duration
+	ListenAddr            string
+	DataDir               string
+	DBPath                string
+	ShutdownTimeout       time.Duration
+	SessionTTL            time.Duration
+	SecureCookies         bool
+	EnrollmentTTL         time.Duration
+	AgentOfflineThreshold time.Duration
 }
 
 // Load reads configuration from the process environment.
@@ -120,6 +128,19 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		)
 	}
 	cfg.EnrollmentTTL = enrollmentTTL
+
+	rawAgentOfflineThreshold := strings.TrimSpace(envOr(lookup, "AGENT_OFFLINE_THRESHOLD", DefaultAgentOfflineThreshold.String()))
+	agentOfflineThreshold, err := time.ParseDuration(rawAgentOfflineThreshold)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: AGENT_OFFLINE_THRESHOLD %q: %w", rawAgentOfflineThreshold, err)
+	}
+	if agentOfflineThreshold < MinAgentOfflineThreshold || agentOfflineThreshold > MaxAgentOfflineThreshold {
+		return Config{}, fmt.Errorf(
+			"config: AGENT_OFFLINE_THRESHOLD must be between %s and %s, got %q",
+			MinAgentOfflineThreshold, MaxAgentOfflineThreshold, rawAgentOfflineThreshold,
+		)
+	}
+	cfg.AgentOfflineThreshold = agentOfflineThreshold
 
 	return cfg, nil
 }

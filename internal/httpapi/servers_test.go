@@ -8,6 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"configtwin/internal/servermgmt"
 )
 
 func (f *fixture) requestJSON(t *testing.T, method, path string, payload any, origin string) (int, http.Header, []byte) {
@@ -409,5 +412,196 @@ func TestServerManagementInputValidation(t *testing.T) {
 				t.Errorf("Content-Type = %q, want JSON error", recorder.Header().Get("Content-Type"))
 			}
 		})
+	}
+}
+
+// postAuth posts JSON to path, optionally with a Bearer authorization header,
+// and returns the status, headers, and body.
+func (f *fixture) postAuth(t *testing.T, path string, payload any, secret string) (int, http.Header, []byte) {
+	t.Helper()
+
+	var body io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = bytes.NewReader(encoded)
+	}
+
+	request, err := http.NewRequest(http.MethodPost, f.server.URL+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if secret != "" {
+		request.Header.Set("Authorization", "Bearer "+secret)
+	}
+
+	response, err := f.client.Do(request)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer response.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, response.Header, responseBody
+}
+
+func (f *fixture) issueCredentialSecret(t *testing.T, serverID, scope string) string {
+	t.Helper()
+	status, _, body := f.requestJSON(t, http.MethodPost, "/api/v1/servers/"+serverID+"/credentials", map[string]string{"scope": scope}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("issue credential status = %d, want 201: %s", status, body)
+	}
+	var issued struct {
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(body, &issued); err != nil {
+		t.Fatal(err)
+	}
+	if issued.Secret == "" {
+		t.Fatal("issued credential secret is empty")
+	}
+	return issued.Secret
+}
+
+func TestAgentHeartbeatAuthenticatesByCredential(t *testing.T) {
+	f := newFixture(t, fixtureOptions{})
+	f.loginAdmin(t)
+
+	status, _, body := f.requestJSON(t, http.MethodPost, "/api/v1/servers", map[string]string{"name": "web-1"}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("create server status = %d, want 201: %s", status, body)
+	}
+	var server struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &server); err != nil {
+		t.Fatal(err)
+	}
+
+	secret := f.issueCredentialSecret(t, server.ID, servermgmt.ScopeConfigRead)
+
+	// No credential -> 401.
+	if status, _, _ := f.postAuth(t, "/api/v1/agent/heartbeat", map[string]any{
+		"report_id":     "report-1",
+		"agent_version": "1.0.0",
+		"hostname":      "host",
+		"os":            "linux",
+		"arch":          "amd64",
+	}, ""); status != http.StatusUnauthorized {
+		t.Fatalf("heartbeat without credential status = %d, want 401: %s", status, body)
+	}
+
+	// Invalid credential -> 401 (generic).
+	if status, _, _ := f.postAuth(t, "/api/v1/agent/heartbeat", map[string]any{
+		"report_id":     "report-1",
+		"agent_version": "1.0.0",
+	}, "not-a-credential"); status != http.StatusUnauthorized {
+		t.Fatalf("heartbeat with invalid credential status = %d, want 401", status)
+	}
+
+	// Malformed authorization -> 401.
+	request, err := http.NewRequest(http.MethodPost, f.server.URL+"/api/v1/agent/heartbeat", strings.NewReader(`{"report_id":"report-1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Token not-bearer")
+	response, err := f.client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("heartbeat with malformed auth status = %d, want 401", response.StatusCode)
+	}
+
+	// Valid credential -> 204.
+	if status, _, _ := f.postAuth(t, "/api/v1/agent/heartbeat", map[string]any{
+		"report_id":     "report-1",
+		"agent_version": "1.0.0",
+		"hostname":      "host",
+		"os":            "linux",
+		"arch":          "amd64",
+	}, secret); status != http.StatusNoContent {
+		t.Fatalf("heartbeat status = %d, want 204: %s", status, body)
+	}
+
+	// Duplicate report_id is idempotent -> 204.
+	if status, _, _ := f.postAuth(t, "/api/v1/agent/heartbeat", map[string]any{
+		"report_id":     "report-1",
+		"agent_version": "1.0.0",
+		"hostname":      "host",
+		"os":            "linux",
+		"arch":          "amd64",
+	}, secret); status != http.StatusNoContent {
+		t.Fatalf("duplicate heartbeat status = %d, want 204", status)
+	}
+
+	// Invalid body -> 400.
+	if status, _, _ := f.postAuth(t, "/api/v1/agent/heartbeat", map[string]any{
+		"report_id": strings.Repeat("a", 200),
+	}, secret); status != http.StatusBadRequest {
+		t.Fatalf("oversized report_id status = %d, want 400", status)
+	}
+}
+
+func TestAgentHeartbeatUpdatesServerMetadata(t *testing.T) {
+	f := newFixture(t, fixtureOptions{})
+	f.loginAdmin(t)
+
+	status, _, body := f.requestJSON(t, http.MethodPost, "/api/v1/servers", map[string]string{"name": "web-1"}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("create server status = %d, want 201: %s", status, body)
+	}
+	var server struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &server); err != nil {
+		t.Fatal(err)
+	}
+	secret := f.issueCredentialSecret(t, server.ID, servermgmt.ScopeConfigRead)
+
+	if status, _, _ := f.postAuth(t, "/api/v1/agent/heartbeat", map[string]any{
+		"report_id":     "report-meta",
+		"agent_version": "2.0.0",
+		"hostname":      "node-1",
+		"os":            "linux",
+		"arch":          "arm64",
+	}, secret); status != http.StatusNoContent {
+		t.Fatalf("heartbeat status = %d, want 204", status)
+	}
+
+	status, _, body = f.requestJSON(t, http.MethodGet, "/api/v1/servers/"+server.ID, nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("get server status = %d, want 200: %s", status, body)
+	}
+	var got struct {
+		ID           string     `json:"id"`
+		AgentVersion string     `json:"agent_version"`
+		Hostname     string     `json:"hostname"`
+		OS           string     `json:"os"`
+		Arch         string     `json:"arch"`
+		LastSeenAt   *time.Time `json:"last_seen_at"`
+		Online       bool       `json:"online"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.AgentVersion != "2.0.0" || got.Hostname != "node-1" || got.OS != "linux" || got.Arch != "arm64" {
+		t.Errorf("agent metadata = %+v", got)
+	}
+	if got.LastSeenAt == nil {
+		t.Error("last_seen_at was not set")
+	}
+	if !got.Online {
+		t.Error("server should be online shortly after heartbeat")
 	}
 }

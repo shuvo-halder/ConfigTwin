@@ -37,6 +37,10 @@ const (
 	ActionCredentialRotate = "credential.rotate"
 	ActionCredentialRevoke = "credential.revoke"
 
+	// ActionAgentHeartbeat is recorded when an agent submits a heartbeat. The
+	// actor is the server bound to the credential, not an administrator session.
+	ActionAgentHeartbeat = "agent.heartbeat"
+
 	maxActionLength       = 64
 	maxResourceTypeLength = 64
 	maxResourceIDLength   = 128
