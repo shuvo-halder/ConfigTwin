@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
+	"configtwin/internal/audit"
 	"configtwin/internal/servermgmt"
 )
 
@@ -92,14 +95,16 @@ type redemptionResponse struct {
 }
 
 // requireAdmin rejects unauthenticated requests and otherwise passes the
-// request to the handler. Authorization in Phase 02 is a single admin role.
-func (h *handler) requireAdmin(next http.HandlerFunc) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := h.authenticatedUser(w, r); !ok {
+// request and the resolved administrator to the handler. Authorization in
+// Phase 02 is a single admin role.
+func (h *handler) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, ok := h.authenticatedUser(w, r)
+		if !ok {
 			return
 		}
-		next(w, r)
-	})
+		next(w, r.WithContext(withUser(r.Context(), user)))
+	}
 }
 
 func (h *handler) createServerGroup(w http.ResponseWriter, r *http.Request) {
@@ -113,6 +118,7 @@ func (h *handler) createServerGroup(w http.ResponseWriter, r *http.Request) {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionGroupCreate, "server_group", group.ID, nil)
 	writeJSON(w, http.StatusCreated, toGroupResponse(group))
 }
 
@@ -131,7 +137,7 @@ func (h *handler) listServerGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) getServerGroup(w http.ResponseWriter, r *http.Request) {
-	group, err := h.servers.GetGroup(r.Context(), r.PathValue("id"))
+	group, err := h.servers.GetGroup(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		h.writeServerError(w, err)
 		return
@@ -145,7 +151,7 @@ func (h *handler) updateServerGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	current, err := h.servers.GetGroup(r.Context(), r.PathValue("id"))
+	current, err := h.servers.GetGroup(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		h.writeServerError(w, err)
 		return
@@ -159,19 +165,22 @@ func (h *handler) updateServerGroup(w http.ResponseWriter, r *http.Request) {
 		description = *request.Description
 	}
 
-	group, err := h.servers.UpdateGroup(r.Context(), r.PathValue("id"), name, description)
+	group, err := h.servers.UpdateGroup(r.Context(), chi.URLParam(r, "id"), name, description)
 	if err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionGroupUpdate, "server_group", group.ID, nil)
 	writeJSON(w, http.StatusOK, toGroupResponse(group))
 }
 
 func (h *handler) deleteServerGroup(w http.ResponseWriter, r *http.Request) {
-	if err := h.servers.DeleteGroup(r.Context(), r.PathValue("id")); err != nil {
+	id := chi.URLParam(r, "id")
+	if err := h.servers.DeleteGroup(r.Context(), id); err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionGroupDelete, "server_group", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -186,6 +195,7 @@ func (h *handler) createServer(w http.ResponseWriter, r *http.Request) {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionServerCreate, "server", server.ID, map[string]any{"group_id": server.GroupID})
 	writeJSON(w, http.StatusCreated, toServerResponse(server))
 }
 
@@ -204,7 +214,7 @@ func (h *handler) listServers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) getServer(w http.ResponseWriter, r *http.Request) {
-	server, err := h.servers.GetServer(r.Context(), r.PathValue("id"))
+	server, err := h.servers.GetServer(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		h.writeServerError(w, err)
 		return
@@ -218,7 +228,7 @@ func (h *handler) updateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	current, err := h.servers.GetServer(r.Context(), r.PathValue("id"))
+	current, err := h.servers.GetServer(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		h.writeServerError(w, err)
 		return
@@ -242,19 +252,22 @@ func (h *handler) updateServer(w http.ResponseWriter, r *http.Request) {
 		groupID = value
 	}
 
-	server, err := h.servers.UpdateServer(r.Context(), r.PathValue("id"), name, description, groupID)
+	server, err := h.servers.UpdateServer(r.Context(), chi.URLParam(r, "id"), name, description, groupID)
 	if err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionServerUpdate, "server", server.ID, map[string]any{"group_id": server.GroupID})
 	writeJSON(w, http.StatusOK, toServerResponse(server))
 }
 
 func (h *handler) deleteServer(w http.ResponseWriter, r *http.Request) {
-	if err := h.servers.DeleteServer(r.Context(), r.PathValue("id")); err != nil {
+	id := chi.URLParam(r, "id")
+	if err := h.servers.DeleteServer(r.Context(), id); err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionServerDelete, "server", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -264,11 +277,15 @@ func (h *handler) createEnrollmentToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	raw, token, err := h.servers.CreateEnrollmentToken(r.Context(), r.PathValue("id"), request.Scope)
+	raw, token, err := h.servers.CreateEnrollmentToken(r.Context(), chi.URLParam(r, "id"), request.Scope)
 	if err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionEnrollmentTokenCreate, "server", token.ServerID, map[string]any{
+		"scope":    token.Scope,
+		"token_id": token.ID,
+	})
 	writeJSON(w, http.StatusCreated, enrollmentTokenResponse{
 		ID:        token.ID,
 		ServerID:  token.ServerID,
@@ -290,6 +307,10 @@ func (h *handler) redeemEnrollment(w http.ResponseWriter, r *http.Request) {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionEnrollmentRedeem, "server", redemption.Server.ID, map[string]any{
+		"scope":         redemption.Credential.Scope,
+		"credential_id": redemption.Credential.ID,
+	})
 	writeJSON(w, http.StatusCreated, redemptionResponse{
 		Server:     toServerResponse(redemption.Server),
 		Credential: toCredentialResponse(redemption.Credential),
@@ -303,11 +324,15 @@ func (h *handler) issueServerCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	raw, credential, err := h.servers.IssueCredential(r.Context(), r.PathValue("id"), request.Scope)
+	raw, credential, err := h.servers.IssueCredential(r.Context(), chi.URLParam(r, "id"), request.Scope)
 	if err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionCredentialIssue, "server", credential.ServerID, map[string]any{
+		"scope":         credential.Scope,
+		"credential_id": credential.ID,
+	})
 	writeJSON(w, http.StatusCreated, issuedCredentialResponse{
 		Credential: toCredentialResponse(credential),
 		Secret:     raw,
@@ -315,7 +340,7 @@ func (h *handler) issueServerCredential(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *handler) listServerCredentials(w http.ResponseWriter, r *http.Request) {
-	credentials, err := h.servers.ListCredentials(r.Context(), r.PathValue("id"))
+	credentials, err := h.servers.ListCredentials(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		h.writeServerError(w, err)
 		return
@@ -329,11 +354,16 @@ func (h *handler) listServerCredentials(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *handler) rotateCredential(w http.ResponseWriter, r *http.Request) {
-	raw, credential, err := h.servers.RotateCredential(r.Context(), r.PathValue("id"))
+	previousID := chi.URLParam(r, "id")
+	raw, credential, err := h.servers.RotateCredential(r.Context(), previousID)
 	if err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionCredentialRotate, "credential", previousID, map[string]any{
+		"scope":       credential.Scope,
+		"replaced_by": credential.ID,
+	})
 	writeJSON(w, http.StatusCreated, issuedCredentialResponse{
 		Credential: toCredentialResponse(credential),
 		Secret:     raw,
@@ -341,10 +371,12 @@ func (h *handler) rotateCredential(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) revokeCredential(w http.ResponseWriter, r *http.Request) {
-	if err := h.servers.RevokeCredential(r.Context(), r.PathValue("id")); err != nil {
+	id := chi.URLParam(r, "id")
+	if err := h.servers.RevokeCredential(r.Context(), id); err != nil {
 		h.writeServerError(w, err)
 		return
 	}
+	h.recordAudit(r, "", audit.ActionCredentialRevoke, "credential", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 

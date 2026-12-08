@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"configtwin/internal/audit"
 	"configtwin/internal/auth"
 	"configtwin/internal/config"
 	"configtwin/internal/database"
@@ -110,6 +111,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	auditService, err := audit.NewService(db.SQL())
+	if err != nil {
+		logger.Error("could not initialise audit logging", "error", err)
+		return 1
+	}
+
 	purgeCtx, cancelPurge := context.WithTimeout(context.Background(), startupPurgeTimeout)
 	removed, err := authService.PurgeExpiredSessions(purgeCtx)
 	if err != nil {
@@ -140,6 +147,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Health:        healthHandler,
 		Auth:          authService,
 		Servers:       serverService,
+		Audit:         auditService,
 		Logger:        logger,
 		SecureCookies: cfg.SecureCookies,
 	})

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"configtwin/internal/audit"
 	"configtwin/internal/auth"
 	"configtwin/internal/database"
 	"configtwin/internal/health"
@@ -27,7 +28,7 @@ const (
 	testPassword = "correct horse battery staple"
 )
 
-var testParams = auth.PasswordParams{Iterations: 1_000, SaltLength: 16, KeyLength: 32}
+var testParams = auth.PasswordParams{Memory: 8 * 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32}
 
 type probeFunc func() error
 
@@ -70,6 +71,11 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 		t.Fatalf("servermgmt.NewService() error = %v", err)
 	}
 
+	auditService, err := audit.NewService(db.SQL())
+	if err != nil {
+		t.Fatalf("audit.NewService() error = %v", err)
+	}
+
 	healthHandler, err := health.New(health.Options{
 		Service:    "configtwin-test",
 		Version:    "test",
@@ -84,6 +90,7 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 		Health:        healthHandler,
 		Auth:          service,
 		Servers:       serverService,
+		Audit:         auditService,
 		SecureCookies: options.secureCookies,
 	})
 	if err != nil {

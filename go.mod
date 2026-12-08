@@ -1,8 +1,12 @@
 module configtwin
 
-go 1.25.0
+go 1.25.1
 
-require modernc.org/sqlite v1.53.0
+require (
+	github.com/go-chi/chi/v5 v5.5.0
+	golang.org/x/crypto v0.45.0
+	modernc.org/sqlite v1.53.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

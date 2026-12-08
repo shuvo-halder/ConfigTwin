@@ -1,8 +1,10 @@
-// Package httpapi exposes the service's HTTP routes: health probes and the
-// Phase 01 authentication/session endpoints.
+// Package httpapi exposes the service's HTTP routes: health probes,
+// authentication/session endpoints, server management, enrollment, scoped
+// credentials, and audit hooks.
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
+	"configtwin/internal/audit"
 	"configtwin/internal/auth"
 	"configtwin/internal/servermgmt"
 )
@@ -30,6 +35,7 @@ type Options struct {
 	Health        http.Handler
 	Auth          *auth.Service
 	Servers       *servermgmt.Service
+	Audit         *audit.Service
 	Logger        *slog.Logger
 	SecureCookies bool
 }
@@ -38,9 +44,14 @@ type handler struct {
 	health        http.Handler
 	auth          *auth.Service
 	servers       *servermgmt.Service
+	audit         *audit.Service
 	logger        *slog.Logger
 	secureCookies bool
 }
+
+type contextKey int
+
+const userContextKey contextKey = iota
 
 type userResponse struct {
 	ID        string    `json:"id"`
@@ -70,6 +81,9 @@ func New(options Options) (http.Handler, error) {
 	if options.Servers == nil {
 		return nil, fmt.Errorf("httpapi: server management service is required")
 	}
+	if options.Audit == nil {
+		return nil, fmt.Errorf("httpapi: audit service is required")
+	}
 
 	logger := options.Logger
 	if logger == nil {
@@ -80,38 +94,39 @@ func New(options Options) (http.Handler, error) {
 		health:        options.Health,
 		auth:          options.Auth,
 		servers:       options.Servers,
+		audit:         options.Audit,
 		logger:        logger,
 		secureCookies: options.SecureCookies,
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("GET /healthz", h.health)
-	mux.Handle("GET /readyz", h.health)
-	mux.HandleFunc("POST /api/v1/auth/login", h.login)
-	mux.HandleFunc("GET /api/v1/auth/session", h.session)
-	mux.HandleFunc("POST /api/v1/auth/logout", h.logout)
+	router := chi.NewRouter()
+	router.Get("/healthz", h.health.ServeHTTP)
+	router.Get("/readyz", h.health.ServeHTTP)
+	router.Post("/api/v1/auth/login", h.login)
+	router.Get("/api/v1/auth/session", h.session)
+	router.Post("/api/v1/auth/logout", h.logout)
 
-	mux.Handle("POST /api/v1/server-groups", h.requireAdmin(h.createServerGroup))
-	mux.Handle("GET /api/v1/server-groups", h.requireAdmin(h.listServerGroups))
-	mux.Handle("GET /api/v1/server-groups/{id}", h.requireAdmin(h.getServerGroup))
-	mux.Handle("PATCH /api/v1/server-groups/{id}", h.requireAdmin(h.updateServerGroup))
-	mux.Handle("DELETE /api/v1/server-groups/{id}", h.requireAdmin(h.deleteServerGroup))
+	router.Post("/api/v1/server-groups", h.requireAdmin(h.createServerGroup))
+	router.Get("/api/v1/server-groups", h.requireAdmin(h.listServerGroups))
+	router.Get("/api/v1/server-groups/{id}", h.requireAdmin(h.getServerGroup))
+	router.Patch("/api/v1/server-groups/{id}", h.requireAdmin(h.updateServerGroup))
+	router.Delete("/api/v1/server-groups/{id}", h.requireAdmin(h.deleteServerGroup))
 
-	mux.Handle("POST /api/v1/servers", h.requireAdmin(h.createServer))
-	mux.Handle("GET /api/v1/servers", h.requireAdmin(h.listServers))
-	mux.Handle("GET /api/v1/servers/{id}", h.requireAdmin(h.getServer))
-	mux.Handle("PATCH /api/v1/servers/{id}", h.requireAdmin(h.updateServer))
-	mux.Handle("DELETE /api/v1/servers/{id}", h.requireAdmin(h.deleteServer))
-	mux.Handle("POST /api/v1/servers/{id}/enrollment-tokens", h.requireAdmin(h.createEnrollmentToken))
-	mux.Handle("GET /api/v1/servers/{id}/credentials", h.requireAdmin(h.listServerCredentials))
-	mux.Handle("POST /api/v1/servers/{id}/credentials", h.requireAdmin(h.issueServerCredential))
+	router.Post("/api/v1/servers", h.requireAdmin(h.createServer))
+	router.Get("/api/v1/servers", h.requireAdmin(h.listServers))
+	router.Get("/api/v1/servers/{id}", h.requireAdmin(h.getServer))
+	router.Patch("/api/v1/servers/{id}", h.requireAdmin(h.updateServer))
+	router.Delete("/api/v1/servers/{id}", h.requireAdmin(h.deleteServer))
+	router.Post("/api/v1/servers/{id}/enrollment-tokens", h.requireAdmin(h.createEnrollmentToken))
+	router.Get("/api/v1/servers/{id}/credentials", h.requireAdmin(h.listServerCredentials))
+	router.Post("/api/v1/servers/{id}/credentials", h.requireAdmin(h.issueServerCredential))
 
-	mux.HandleFunc("POST /api/v1/enrollments/redeem", h.redeemEnrollment)
+	router.Post("/api/v1/enrollments/redeem", h.redeemEnrollment)
 
-	mux.Handle("POST /api/v1/credentials/{id}/rotate", h.requireAdmin(h.rotateCredential))
-	mux.Handle("POST /api/v1/credentials/{id}/revoke", h.requireAdmin(h.revokeCredential))
+	router.Post("/api/v1/credentials/{id}/rotate", h.requireAdmin(h.rotateCredential))
+	router.Post("/api/v1/credentials/{id}/revoke", h.requireAdmin(h.revokeCredential))
 
-	return securityHeaders(sameOrigin(mux)), nil
+	return securityHeaders(sameOrigin(router)), nil
 }
 
 func (h *handler) login(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +169,7 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.setSessionCookie(w, token, session.ExpiresAt)
+	h.recordAudit(r, user.ID, audit.ActionLogin, "session", "", nil)
 	writeJSON(w, http.StatusOK, loginResponse{
 		User:      toUserResponse(user),
 		ExpiresAt: session.ExpiresAt,
@@ -169,7 +185,11 @@ func (h *handler) session(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
+	var actorID string
 	if cookie, err := r.Cookie(SessionCookieName); err == nil {
+		if user, _, lookupErr := h.auth.LookupSession(r.Context(), cookie.Value); lookupErr == nil {
+			actorID = user.ID
+		}
 		if err := h.auth.RevokeSession(r.Context(), cookie.Value); err != nil {
 			h.logger.Error("could not revoke session", "error", err)
 			writeError(w, http.StatusInternalServerError, "authentication is unavailable")
@@ -177,8 +197,46 @@ func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if actorID != "" {
+		h.recordAudit(r, actorID, audit.ActionLogout, "session", "", nil)
+	}
 	h.clearSessionCookie(w)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// recordAudit writes one audit entry. An empty actorUserID falls back to the
+// administrator resolved by requireAdmin. Audit failures are logged but never
+// fail the completed action.
+func (h *handler) recordAudit(r *http.Request, actorUserID, action, resourceType, resourceID string, metadata map[string]any) {
+	actorID := actorUserID
+	if actorID == "" {
+		if user, ok := userFromContext(r.Context()); ok {
+			actorID = user.ID
+		}
+	}
+
+	var actor *string
+	if actorID != "" {
+		actor = &actorID
+	}
+	if err := h.audit.Record(r.Context(), audit.Event{
+		ActorUserID:  actor,
+		Action:       action,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		Metadata:     metadata,
+	}); err != nil {
+		h.logger.Error("could not record audit event", "action", action, "error", err)
+	}
+}
+
+func withUser(ctx context.Context, user auth.User) context.Context {
+	return context.WithValue(ctx, userContextKey, user)
+}
+
+func userFromContext(ctx context.Context) (auth.User, bool) {
+	user, ok := ctx.Value(userContextKey).(auth.User)
+	return user, ok
 }
 
 func (h *handler) authenticatedUser(w http.ResponseWriter, r *http.Request) (auth.User, bool) {

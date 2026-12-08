@@ -206,6 +206,23 @@ func (s *Service) Authenticate(ctx context.Context, email, password string) (Use
 		return User{}, ErrInvalidCredentials
 	}
 
+	// Upgrade legacy PBKDF2 hashes (and old Argon2id parameters) only after a
+	// successful verification, so a failed upgrade can never weaken the stored
+	// credential. The password is already known-correct at this point.
+	if needsRehash(hash, s.params) {
+		upgraded, err := HashPassword(password, s.params)
+		if err != nil {
+			return User{}, fmt.Errorf("auth: upgrade password hash: %w", err)
+		}
+		now := s.now().UTC()
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?
+		`, upgraded, now.Unix(), user.ID); err != nil {
+			return User{}, fmt.Errorf("auth: store upgraded password hash: %w", err)
+		}
+		updatedAt = now.Unix()
+	}
+
 	user.CreatedAt = time.Unix(createdAt, 0).UTC()
 	user.UpdatedAt = time.Unix(updatedAt, 0).UTC()
 	return user, nil

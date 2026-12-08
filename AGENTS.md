@@ -2,12 +2,14 @@
 
 ## Current state
 
-The repository is at **Phase 02 — Server Management** only. It contains the
-Phase 00 deployment foundation, Phase 01 authentication/sessions, and Phase 02
-server registration, groups, one-time enrollment, and scoped credential
-management. It does not implement configuration collection/comparison, a UI, or
-later phases. Do not implement later phases without an explicit instruction and
-an updated roadmap.
+The repository is at **Phase 02.5 — Baseline, Stack Alignment & Audit
+Foundation**. It contains the Phase 00 deployment foundation, Phase 01
+authentication/sessions, Phase 02 server registration, groups, one-time
+enrollment, and scoped credential management, plus the Phase 02.5 Chi router,
+Argon2id password hashing, and append-only audit logging. It does not implement
+configuration collection/comparison, an agent, a UI, notifications, or later
+phases. Phases 03–13 are defined in `docs/ROADMAP.md` but must not be implemented
+without an explicit instruction and a roadmap update.
 
 ## Commands
 
@@ -32,9 +34,11 @@ Defaults: `LISTEN_ADDR=127.0.0.1:8080`, `DATA_DIR=./data`,
 - `internal/config` — environment parsing and validation.
 - `internal/database` — SQLite connection, embedded migrations, checksums.
 - `internal/health` — HTTP handlers and response/security headers.
-- `internal/auth` — password hashing, initial admin, users, sessions.
+- `internal/auth` — Argon2id password hashing (legacy PBKDF2 verify), initial
+  admin, users, sessions.
+- `internal/audit` — append-only, metadata-only audit log service.
 - `internal/servermgmt` — server groups, registration, enrollment, credentials.
-- `internal/httpapi` — top-level routing, JSON API, cookie/CSRF controls.
+- `internal/httpapi` — Chi router, JSON API, cookie/CSRF controls, audit hooks.
 - `internal/storage` — data-directory probe and persistent instance ID.
 - `test/smoke` — end-to-end binary test behind the `smoke` build tag.
 - `test/deploy` — static tests for private-by-default deployment invariants.
@@ -61,8 +65,10 @@ own review and tests:
 7. The data volume is the only writable path in containers.
 8. Initial administrator creation is CLI-only, permitted only while the users
    table is empty, reads the password from stdin, and never logs or echoes it.
-9. Passwords use salted PBKDF2-HMAC-SHA256; only session-token hashes are
-   persisted. Never return password hashes or raw session tokens to clients.
+9. Passwords use salted Argon2id. Legacy PBKDF2-HMAC-SHA256 hashes remain
+   verifiable and are upgraded only after a successful login. Only session,
+   enrollment-token, and credential hashes are persisted. Never return password
+   hashes or raw session tokens to clients.
 10. Session cookies stay `HttpOnly`, `SameSite=Lax`, and `Secure` by default.
     Only loopback development may set `SESSION_COOKIE_SECURE=false`.
 11. Credential failures must return one generic response for unknown accounts,
@@ -78,13 +84,19 @@ own review and tests:
     atomically. Revocation must remain idempotent.
 16. Supported scopes are exactly `config:read` and `config:write`. Do not add a
     credential-use endpoint without a later phase and its own review.
+17. Audit rows are append-only and metadata-only. They must never contain
+    passwords, password hashes, raw tokens, credential secrets, or token hashes.
+    Audit services are not exposed over HTTP in Phase 02.5.
 
 ## Change discipline
 
 - Inspect existing code before editing; preserve working behavior.
 - Keep changes small and covered by tests.
-- Do not add dependencies without need. The only external module is the
-  pure-Go SQLite driver `modernc.org/sqlite`.
+- Do not add dependencies without need. The only external modules are the
+  pure-Go SQLite driver `modernc.org/sqlite`, the `github.com/go-chi/chi/v5`
+  router, and `golang.org/x/crypto` for Argon2id.
+- Keep routing on Chi and password hashing on Argon2id unless a later phase
+  changes them with its own review, migration, and tests.
 - Run `go vet`, unit tests, and the smoke test before reporting completion.
 - Update `docs/PROGRESS.md` with actual commands, results, changed files,
   acceptance criteria status, and unresolved issues.
@@ -132,3 +144,20 @@ own review and tests:
   still apply, and secrets never appear in lists, logs, or errors.
 - Unit tests, vet, formatting, and the local smoke test pass.
 - `docs/PROGRESS.md` records actual results and unresolved issues.
+
+## Phase 02.5 definition of done
+
+- The Phase 02 baseline is re-verified and the results are recorded honestly.
+- Routing uses `github.com/go-chi/chi/v5` while preserving every path, method,
+  `Allow` header, status code, security header, and Origin check.
+- Passwords use Argon2id with bounded parameters; legacy PBKDF2 hashes still
+  verify and are upgraded on successful login.
+- Migration 0003 creates an append-only `audit_logs` table with indexes.
+- Login/logout, group/server CRUD, enrollment-token creation, enrollment
+  redemption, and credential issue/rotate/revoke write audit rows.
+- Audit metadata never contains passwords, hashes, raw tokens, or credential
+  secrets, and is not exposed over HTTP.
+- Unit tests, vet, formatting, the local smoke test, and a `CGO_ENABLED=0` build
+  pass.
+- `docs/PROGRESS.md` records actual results and unresolved issues, including
+  that container verification remains pending until Docker is available.

@@ -41,13 +41,14 @@ func TestOpenRunsMigrationsAndPersists(t *testing.T) {
 	if err := first.SQL().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
 	}
 
 	for _, table := range []string{
 		"users", "sessions",
 		"server_groups", "servers", "enrollment_tokens", "server_credentials",
+		"audit_logs",
 	} {
 		var count int
 		if err := first.SQL().QueryRowContext(ctx,

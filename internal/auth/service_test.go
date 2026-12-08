@@ -12,7 +12,11 @@ import (
 	"configtwin/internal/database"
 )
 
-var testParams = PasswordParams{Iterations: 1_000, SaltLength: 16, KeyLength: 32}
+// testParams uses the cheapest permitted Argon2id settings so unit tests stay
+// fast while still exercising the real hashing and verification code.
+var testParams = PasswordParams{Memory: 8 * 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32}
+
+func testPasswordParams() PasswordParams { return testParams }
 
 func newTestService(t *testing.T) (*Service, *database.DB) {
 	t.Helper()

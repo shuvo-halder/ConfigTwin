@@ -1,11 +1,12 @@
 # ConfigTwin
 
-ConfigTwin is currently at **Phase 02 — Server Management**. It contains a
-hardened Go service with health probes, embedded SQLite migrations, secure
-initial-administrator bootstrap, password authentication, database-backed
-sessions, server groups, server registration, one-time enrollment, and scoped
-credential rotation/revocation. Configuration collection/comparison, a UI, and
-later phases are not implemented.
+ConfigTwin is currently at **Phase 02.5 — Baseline, Stack Alignment & Audit
+Foundation**. It contains a hardened Go service with health probes, embedded
+SQLite migrations, secure initial-administrator bootstrap, Argon2id password
+authentication, database-backed sessions, server groups, server registration,
+one-time enrollment, scoped credential rotation/revocation, and append-only
+audit logging. Routing uses Chi. Configuration collection/comparison, an agent,
+a UI, notifications, and later phases are not implemented.
 
 ## Endpoints
 
@@ -74,8 +75,9 @@ boolean values stop startup with a non-zero exit code.
 
 ## Authentication and sessions
 
-- Passwords are hashed with PBKDF2-HMAC-SHA256 (600,000 iterations by default)
-  and a random 128-bit salt.
+- Passwords are hashed with Argon2id (19 MiB memory, 2 iterations, 1 lane by
+  default) and a random 128-bit salt. Legacy PBKDF2-HMAC-SHA256 hashes still
+  verify and are rehashed with Argon2id on the next successful login.
 - Session tokens are 256-bit random values. Only their SHA-256 hashes are stored
   in SQLite.
 - The session cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` by
@@ -84,6 +86,10 @@ boolean values stop startup with a non-zero exit code.
   passwords, and malformed emails.
 - State-changing requests with a mismatched `Origin` header are rejected in
   addition to `SameSite` cookie protection.
+- Administrators' login, logout, group/server changes, enrollment, and credential
+  actions are recorded in the append-only `audit_logs` table. Audit metadata is
+  metadata-only and never contains passwords, hashes, tokens, or secrets. There
+  is no HTTP endpoint for reading audit rows in Phase 02.5.
 
 Login example (replace the placeholder password; do not use a real credential
 in shared scripts):
@@ -192,6 +198,7 @@ gofmt -l cmd internal test
 go vet ./...
 go test ./... -count=1
 go test -tags=smoke -count=1 ./test/smoke
+CGO_ENABLED=0 go build ./...
 ```
 
 Or run everything:
@@ -246,9 +253,10 @@ cmd/healthsvc/        Service entrypoint, admin bootstrap, healthcheck client
 internal/config/      Environment configuration and validation
 internal/database/    SQLite connection and embedded migrations
 internal/health/      Liveness/readiness HTTP handlers
-internal/auth/        Password hashing, administrator, sessions
+internal/auth/        Argon2id hashing, administrator, sessions
+internal/audit/       Append-only audit log service
 internal/servermgmt/  Server groups, registration, enrollment, credentials
-internal/httpapi/     Router, JSON API, cookie and CSRF controls
+internal/httpapi/     Chi router, JSON API, cookie and CSRF controls
 internal/storage/     Persistent directory probe and instance ID
 test/smoke/           Local end-to-end smoke test (build tag: smoke)
 test/deploy/          Static deployment security invariant tests

@@ -587,3 +587,149 @@ The smoke test also confirmed:
    acceptance criteria met.
 3. Do **not** begin a phase after Phase 02. Phase 02 verification is the
    stopping point.
+
+## Phase 02.5 — Baseline, Stack Alignment & Audit Foundation
+
+**Status:** Implementation complete; local verification passed. Container
+verification remains **pending** because Docker is unavailable.
+
+**Date:** 2026-12-08
+
+### Starting point
+
+Phase 02 was already implemented. This phase re-verified it, replaced the
+standard-library router with Chi, replaced PBKDF2 password hashing with
+Argon2id while keeping legacy verification, added an append-only audit-log
+foundation, and updated the roadmap and security documentation. No product
+feature (agent, collection, drift, UI, notifications) was added.
+
+### Commands and actual results
+
+All commands were run from the repository root on Windows with Go 1.25.1 and
+`GOTOOLCHAIN=local`.
+
+| Command | Result |
+|---------|--------|
+| `gofmt -l cmd internal test` | No output (clean). |
+| `go vet ./...` | No output (clean). |
+| `go test ./... -count=1` | Passed: `cmd/healthsvc`, `internal/audit`, `internal/auth`, `internal/config`, `internal/database`, `internal/health`, `internal/httpapi`, `internal/servermgmt`, `internal/storage`, `test/deploy`. |
+| `CGO_ENABLED=0 go build ./...` | Succeeded. |
+| `go test -tags=smoke -count=1 ./test/smoke` | Passed in 110.805s against the real binary. |
+| `go mod tidy` | No changes required. |
+
+The earliest working-tree files had CRLF endings because
+`core.autocrlf=true`; `gofmt -w` normalized them to LF so the format check is
+clean. Untouched files may still appear as modified in `git status` due to that
+line-ending conversion, but `git diff` contains only the intended changes.
+
+### Dependency change
+
+- Added `github.com/go-chi/chi/v5 v5.5.0` (direct).
+- Added `golang.org/x/crypto v0.45.0` (direct) for Argon2id.
+- `modernc.org/sqlite v1.53.0` remains the only database dependency.
+- `go` directive pinned to `1.25.1`. The latest `x/crypto` required Go 1.26, so
+  version `v0.45.0` (Go 1.24-compatible) was pinned deliberately.
+
+### What was implemented
+
+- **Chi router** (`internal/httpapi/httpapi.go`): replaced `http.ServeMux` with
+  `chi.NewRouter()`, preserving every path, method, `Allow` header, status code,
+  security header, and Origin check. Path parameters use `chi.URLParam`.
+  Handlers now receive the resolved administrator through the request context.
+- **Argon2id** (`internal/auth/password.go`):
+  - New hashes use `$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>`.
+  - Defaults: 19 MiB memory, 2 iterations, 1 lane, 16-byte salt, 32-byte key.
+  - Parameter bounds are validated; comparison is constant-time.
+  - Legacy PBKDF2 hashes still verify.
+- **Rehash on login** (`internal/auth/service.go`): after a successful
+  verification, legacy or outdated hashes are rehashed with current Argon2id
+  parameters and the user row is updated. Failed upgrades do not weaken the
+  stored hash.
+- **Audit foundation**:
+  - `internal/database/migrations/0003_audit.sql` adds `audit_logs`, indexed by
+    `created_at` and `actor_user_id`.
+  - `internal/audit` records and lists metadata-only entries with bounded
+    validation and size limits.
+  - `internal/httpapi` records login, logout, group/server create/update/delete,
+    enrollment-token creation, enrollment redemption, and credential
+    issue/rotate/revoke.
+  - Audit failures are logged and never fail the primary action. No audit
+    endpoint is exposed.
+- **Wiring** (`cmd/healthsvc/main.go`): creates the audit service and passes it
+  to the HTTP API.
+- **Tests**:
+  - Argon2id round-trip, unique salts, parameter bounds, legacy PBKDF2 verify,
+    and rehash detection.
+  - Audit record/list validation and rejection of invalid or oversized events.
+  - HTTP audit coverage for admin actions, plus a regression test that an
+    enrollment token and credential secrets never appear in audit rows.
+  - Database version/table expectations updated for migration 0003.
+
+### Files changed
+
+- `go.mod`, `go.sum`
+- `cmd/healthsvc/main.go`
+- `internal/auth/password.go`, `internal/auth/password_test.go`,
+  `internal/auth/service.go`, `internal/auth/service_test.go`
+- `internal/audit/audit.go`, `internal/audit/audit_test.go` (new package)
+- `internal/database/migrations/0003_audit.sql` (new)
+- `internal/database/database_test.go`, `internal/database/migrate_test.go`
+- `internal/httpapi/httpapi.go`, `internal/httpapi/servers.go`,
+  `internal/httpapi/httpapi_test.go`, `internal/httpapi/audit_test.go` (new)
+- `AGENTS.md`, `README.md`, `docs/ROADMAP.md`, `docs/SECURITY.md`,
+  `docs/PROGRESS.md`
+
+### Acceptance criteria
+
+| # | Criterion | Status |
+|---|-----------|--------|
+| 1 | All existing tests pass after the Chi migration | **Met** — full unit suite passes; 405/`Allow`, 404, headers, and Origin checks retained. |
+| 2 | Argon2id hashes verify; legacy PBKDF2 verifies and upgrades on login | **Met** — unit tests cover both paths and rehash detection. |
+| 3 | No password, hash, raw token, or credential secret is returned or logged | **Met** — existing secret-non-leakage tests plus new audit-secret regression test. |
+| 4 | Audit rows are written for the intended actions and contain no secrets | **Met** — HTTP audit tests and `TestAuditLogNeverStoresSecrets`. |
+| 5 | `CGO_ENABLED=0 go build ./...` succeeds | **Met** — verified. |
+| 6 | `docs/PROGRESS.md` records actual results and unresolved issues | **Met** — this section. |
+| 7 | Docker-dependent items remain explicitly pending | **Met** — container verification is still not claimed. |
+
+### Baseline re-verification (before changes)
+
+`go test ./... -count=1` passed across the nine Phase 02 packages and
+`go vet ./...` was clean. `gofmt -l cmd internal test` initially flagged files
+purely because of CRLF working-tree endings; after `gofmt -w` it was clean.
+
+### Unresolved issues
+
+1. **Container runtime verification remains pending.** Docker is unavailable, so
+   the image build, Compose startup, in-container migration 0003, audit rows in
+   a container volume, and production template runtime validation were not
+   executed. Static tests and review only.
+2. **Legacy PBKDF2 verification has no removal date.** It remains intentionally
+   to avoid locking out existing administrators; a future phase may remove it
+   after all accounts are observed rehashed.
+3. **Audit rows are not exposed or reviewed through any UI/API.** `List` exists
+   in the service package for a later phase; retention/export policy is not
+   implemented.
+4. **No rate limiting or account lockout** for login or enrollment redemption.
+5. **Server credentials do not expire**, and no credential-use endpoint exists
+   yet, so per-request scope/revocation enforcement is still future work.
+6. **No CI pipeline.**
+7. **Smoke-test wall time varies** (roughly 30s–140s observed across phases);
+   allow several minutes in automation.
+
+### Deviations and notes
+
+- `go mod tidy` initially pulled `golang.org/x/crypto v0.60.0`, which requires
+  Go 1.26. It was pinned to `v0.45.0` and the `go` directive restored to
+  `1.25.1` to match the installed toolchain.
+- Audit records are written at the HTTP layer rather than inside every service
+  method. This keeps the audit context (actor session) available and avoids
+  recording attempts that fail validation before a state change.
+- Enrollment redemption records a `NULL` actor because it is authenticated by
+  token, not an administrator session.
+- No production infrastructure was modified, and no real credentials were
+  requested, generated, or stored.
+
+### Next step
+
+Phase 02.5 is the stopping point. Do **not** begin Phase 03 without explicit
+instruction. Phase 03 is defined in `docs/ROADMAP.md`.

@@ -2,11 +2,13 @@
 
 ## Scope
 
-This document covers Phase 02 — Server Management: the Go service, SQLite
-schema, CLI administrator bootstrap, password authentication, sessions, server
-groups and registration, one-time enrollment, scoped server credentials,
-development container configuration, and production templates. Configuration
-collection/comparison, a UI, and credential-use endpoints do not exist yet.
+This document covers Phase 02.5 — Baseline, Stack Alignment & Audit Foundation:
+the Go service, Chi routing, SQLite schema, CLI administrator bootstrap,
+Argon2id password authentication with legacy PBKDF2 verification, sessions,
+server groups and registration, one-time enrollment, scoped server credentials,
+append-only audit logging, development container configuration, and production
+templates. Configuration collection/comparison, an agent, a UI, and
+credential-use endpoints do not exist yet.
 
 ## Network surface
 
@@ -34,7 +36,8 @@ never be exposed to the public internet:
 - Development Compose publishes on `127.0.0.1` only.
 - Production templates publish no host ports and attach to an `internal: true`
   network. A trusted TLS-terminating reverse proxy must front any exposed route.
-- Unknown paths return `404`; unsupported methods return `405`.
+- The router is `github.com/go-chi/chi/v5`. Unknown paths return `404`;
+  unsupported methods return `405` with an `Allow` header.
 - API and health responses set `Cache-Control: no-store`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a
   restrictive `Content-Security-Policy`.
@@ -56,9 +59,14 @@ never be exposed to the public internet:
 
 ## Passwords
 
-- PBKDF2-HMAC-SHA256 with a random 128-bit salt, 256-bit derived key, and
-  600,000 iterations.
-- Password hashes are encoded with scheme, version, and iteration count so
+- New passwords are hashed with Argon2id using a PHC-style encoding:
+  19 MiB memory, 2 iterations, 1 lane, a random 128-bit salt, and a 256-bit
+  derived key by default. Cost parameters are bounded and validated.
+- Legacy Phase 01/02 PBKDF2-HMAC-SHA256 hashes remain verifiable. After a
+  successful login, a legacy hash (or an Argon2id hash with outdated parameters)
+  is rehashed with the current Argon2id parameters and the user row is updated.
+  A failed upgrade never weakens the stored hash.
+- Password hashes are encoded with scheme, version, and cost parameters so
   future parameters can be migrated deliberately.
 - Verification uses a constant-time comparison.
 - Unknown accounts, wrong passwords, and malformed emails perform comparable
@@ -137,15 +145,36 @@ never be exposed to the public internet:
 - No endpoint accepts a server credential yet. A later phase that consumes these
   credentials must enforce the scope and revocation status per request.
 
+## Audit logging
+
+- Migration `0003_audit.sql` creates an append-only `audit_logs` table with an
+  actor reference, action, resource type/id, JSON metadata, and UTC timestamp.
+- Login, logout, group/server create/update/delete, enrollment-token creation,
+  enrollment redemption, and credential issue/rotate/revoke are recorded.
+- Audit rows are metadata-only. They never contain passwords, password hashes,
+  raw tokens, credential secrets, or token hashes. A regression test issues a
+  token and credential and asserts that neither raw value appears in any audit
+  row.
+- Enrollment redemption is not performed by an administrator session, so its
+  actor is `NULL`; the affected server and credential IDs are recorded instead.
+- Audit failures are logged and do not fail the primary action. Audit rows are
+  not exposed over HTTP in Phase 02.5.
+- The table is append-only by convention: application code never updates or
+  deletes audit rows. A future retention policy must preserve the documented
+  retention window and must not rewrite history.
+
 ## Data handled
 
-- Administrator email address and PBKDF2 password hash.
+- Administrator email address and Argon2id password hash (legacy PBKDF2 hashes
+  are upgraded on login).
 - SHA-256 hashes of session tokens, with user ID, creation, and expiry times.
 - Server-group and server names, descriptions, and group assignments.
 - SHA-256 hashes of one-time enrollment tokens, with server ID, scope, creation,
   expiry, and use time.
 - SHA-256 hashes of server credentials, with server ID, scope, creation time,
   revocation time, and rotation replacement.
+- Append-only audit rows with actor user ID, action, resource type/id, non-secret
+  JSON metadata, and UTC timestamp.
 - A random 128-bit instance identifier in `DATA_DIR/instance-id`, mode `0440`.
 - A readiness probe writes and removes a temporary file in `DATA_DIR`.
 - The SQLite database and WAL files live in `DATA_DIR`.
@@ -208,7 +237,7 @@ run arbitrary commands from untrusted input inside it.
 |------|------------------|
 | Public exposure of health/auth/server-management endpoints | Prevented by loopback default, loopback-only dev publish, no production ports, and an internal-only network. Requires operator discipline. |
 | Default or guessed administrator credentials | No default accounts; first-run admin is CLI-only and password policy is enforced. |
-| Password cracking after database theft | Salted PBKDF2-HMAC-SHA256 at 600,000 iterations; remains a residual risk if the volume is stolen. |
+| Password cracking after database theft | Salted Argon2id with memory-hard parameters; remains a residual risk if the volume is stolen. |
 | Online brute force / credential stuffing | Not mitigated by rate limiting or account lockout yet. Keep deployment private; this is required before public exposure. |
 | Enrollment-token theft or replay | 256-bit token, short bounded expiry, SHA-256 hash at rest, and atomic single use. The raw token is returned once. No redemption rate limiting yet. |
 | Enrollment-token guessing | 256-bit random tokens make guessing infeasible. No rate limiting is added, so keep the endpoint private. |
@@ -226,7 +255,7 @@ run arbitrary commands from untrusted input inside it.
 | Denial of service | Resource limits bound impact; no request rate limiting yet. Keep the service private. |
 | Transport interception | No TLS in the service. Production must use a TLS-terminating proxy on a private network; the proxy should preserve the original `Host` so the Origin check works. |
 | Image supply-chain tampering | Production template requires a digest; process is a deployment responsibility. |
-| Log leakage | Logs include listen address, data directory, version, instance ID, session TTL, enrollment TTL, cookie-security mode, and generic server-management failures. No emails, passwords, token hashes, credential hashes, raw tokens, or secrets. |
+| Log leakage | Logs include listen address, data directory, version, instance ID, session TTL, enrollment TTL, cookie-security mode, and generic server-management failures. Audit failures are logged by action name only. No emails, passwords, token hashes, credential hashes, raw tokens, or secrets. |
 
 ## Before any public exposure
 
@@ -236,7 +265,8 @@ At minimum, a later phase must add:
    progressive delays.
 2. A reviewed public network path with TLS termination and required security
    headers at the proxy.
-3. MFA, password reset, and audit logging appropriate to the deployment.
+3. MFA, password reset, and audit-log review/export appropriate to the
+   deployment.
 4. Secret management that does not store credentials in images or Compose
    files.
 5. A backup and restore procedure that accounts for SQLite WAL consistency and
@@ -244,8 +274,9 @@ At minimum, a later phase must add:
 6. A decision on CSRF tokens for any future browser UI.
 7. Credential expiry and per-request scope/revocation enforcement in the endpoint
    that eventually consumes server credentials.
-8. Audit records for enrollment, credential issuance, rotation, revocation, and
-   server/group changes.
+8. An audit-log retention policy and a reviewed audit-log UI/export; the
+   underlying audit records for enrollment and administrative changes already
+   exist in Phase 02.5.
 
 ## Reporting
 
