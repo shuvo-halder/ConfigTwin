@@ -2,12 +2,14 @@
 
 ## Current state
 
-The repository is at **Phase 02 — Server Management** only. It contains the
+**Phase 02 — Server Management** is the implemented phase. The code contains the
 Phase 00 deployment foundation, Phase 01 authentication/sessions, and Phase 02
 server registration, groups, one-time enrollment, and scoped credential
-management. It does not implement configuration collection/comparison, a UI, or
-later phases. Do not implement later phases without an explicit instruction and
-an updated roadmap.
+management. `docs/ROADMAP.md` now defines Phase 03 (agent channel and
+configuration collection), Phase 04 (drift detection), Phase 05 (minimal UI), and
+Phase 06 (operational hardening), but none of them is implemented. Do not
+implement a later phase without an explicit instruction and its recorded
+acceptance criteria and security review.
 
 ## Commands
 

@@ -1,5 +1,65 @@
 # Progress
 
+## Roadmap status update — 2026-12-10
+
+**Scope:** documentation only. No application code changed; Phase 02 remains the
+implemented phase. `docs/ROADMAP.md` now defines Phases 03–06.
+
+### Completed
+
+| Phase | Delivered | Verification |
+|-------|-----------|--------------|
+| 00 — Deployment foundation | Health/readiness, storage instance ID, hardened image and Compose templates, local scripts | Local build, vet, format, unit and smoke tests passed on 2026-12-07; container runtime pending |
+| 01 — Core backend foundation | Embedded SQLite migrations, CLI admin bootstrap, PBKDF2 passwords, hashed sessions, cookies, Origin checks | Local checks passed on 2026-12-07; container runtime pending |
+| 02 — Server management | Groups, servers, one-time enrollment, scoped credentials, rotation/revocation | Local checks passed on 2026-12-07; container runtime pending |
+
+### Pending
+
+| Item | Why it is pending |
+|------|-------------------|
+| Container runtime verification (Phases 00–02) | Docker is not available on this host; only static checks and review exist |
+| Phase 03 — Agent channel and configuration collection | Defined; implementation not started |
+| Phase 04 — Drift detection and comparison | Defined; implementation not started |
+| Phase 05 — Minimal web UI | Defined; implementation not started |
+| Phase 06 — Operational hardening | Defined; implementation not started |
+| Login/enrollment rate limiting, TLS, audit logging, MFA/password reset, CI | Scheduled across Phases 03 and 06 |
+| Golden-template baseline, pagination/bulk operations, credential expiry | Deferred to later phases |
+| Smoke-test login timeout on slow hosts | The first 2026-12-10 run exceeded the smoke client's 5s timeout during PBKDF2 work; an immediate rerun passed. Raising that timeout is a test-only follow-up and was not changed in this documentation update. |
+
+### Decisions recorded
+
+- Collection is push-only through a Go agent; the service never connects to
+  registered servers or executes remote commands.
+- Snapshot content is stored as-is; the data volume and backups must be
+  encrypted.
+- Delivery order is Phase 03 → 04 → 05 → 06 (product-first).
+- Configuration unit: per-agent allowlisted absolute file paths, described by
+  the agent in each upload; server-side collection profiles are out of scope.
+- Baselines: the server's previous snapshot plus an explicitly promoted group
+  baseline. Golden templates are deferred.
+- Audit logging ships in Phase 06; Phase 03 keeps the existing structured logs
+  and never logs content.
+
+### Changed files
+
+| File | Change |
+|------|--------|
+| `docs/ROADMAP.md` | Added the status overview, Phase 03–06 definitions, delivery gates, and a revised future-phase note. |
+| `docs/PROGRESS.md` | This status record. |
+| `AGENTS.md` | Current state now points at the defined phases and keeps them blocked without explicit instruction. |
+
+### Verification
+
+| Command | Result |
+|---------|--------|
+| `gofmt -l cmd internal test` | **Pass** — no output (2026-12-10). |
+| `go vet ./...` | **Pass** — no output (2026-12-10). |
+| `go build ./...` | **Pass** — no output (2026-12-10). |
+| `go test ./... -count=1` | **Pass** — 9 packages (2026-12-10): `cmd/healthsvc` 49.201s, `internal/auth` 13.713s, `internal/config` 7.178s, `internal/database` 15.760s, `internal/health` 6.203s, `internal/httpapi` 6.597s, `internal/servermgmt` 6.803s, `internal/storage` 4.137s, `test/deploy` 2.574s. |
+| `go test -tags=smoke -count=1 ./test/smoke` | **Pass on rerun** — 50.281s (test 43.49s), 2026-12-10. The first run failed at login because PBKDF2 work exceeded the smoke client's 5s timeout on this slow host; the immediate rerun passed. The readiness-failure cleanup assertion was skipped because Windows held the open database file. |
+
+Documentation-only change: the roadmap update does not alter runtime behavior.
+
 ## Phase 00 — Deployment Foundation
 
 **Status:** Implementation complete; local verification passed. Container

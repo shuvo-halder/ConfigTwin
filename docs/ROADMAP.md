@@ -1,5 +1,22 @@
 # Roadmap
 
+## Status at a glance
+
+Updated 2026-12-10. "Implemented" means the code exists and local verification
+has passed; it does not mean container runtime verification has been done.
+
+| Phase | Scope | Status |
+|-------|-------|--------|
+| 00 | Deployment foundation | Implemented — local verification passed; container runtime pending |
+| 01 | Core backend foundation | Implemented — local verification passed; container runtime pending |
+| 02 | Server management | Implemented — local verification passed; container runtime pending |
+| 03 | Agent channel and configuration collection | Defined — not started |
+| 04 | Drift detection and comparison | Defined — not started |
+| 05 | Minimal web UI | Defined — not started |
+| 06 | Operational hardening | Defined — not started |
+
+Detailed completion and pending items live in `docs/PROGRESS.md`.
+
 ## Phase 00 — Deployment Foundation
 
 **Goal:** establish a minimal, verifiable deployment foundation for ConfigTwin
@@ -202,7 +219,217 @@ implementing configuration collection or comparison.
   TLS termination inside the service, or CI/CD pipelines.
 - Production infrastructure changes or real credentials.
 
+## Phase 03 — Agent Channel and Configuration Collection
+
+**Status:** Defined; not started (2026-12-10).
+
+**Goal:** let an enrolled server authenticate with its credential and upload
+bounded, allowlisted configuration snapshots that an administrator can inspect,
+without implementing comparison, drift detection, or a UI.
+
+### Locked decisions
+
+- Collection is **push-only**: a Go agent runs beside the configuration and
+  uploads it. The service never opens connections to registered servers and
+  never executes remote commands.
+- Snapshot content is stored **as-is**. Because it can contain passwords, keys,
+  and tokens, the data volume and backups must be encrypted; redaction and
+  client-side encryption are out of scope.
+- Delivery order is product-first: Phase 03, then 04, 05, and 06.
+
+### Deliverables
+
+- Rate limiting before agent endpoints are exposed:
+  - in-memory token buckets for `POST /api/v1/auth/login` and
+    `POST /api/v1/enrollments/redeem`, keyed by client address and by
+    account/token prefix;
+  - generic `429` with `Retry-After`, configurable bounds, no new dependency.
+- Credential authentication middleware:
+  - `Authorization: Bearer <secret>` resolved by SHA-256 hash;
+  - revoked, unknown, wrong-scope, and deleted-server credentials share one
+    generic `401`;
+  - constant-time comparison; the presented secret is never logged.
+- Migration `0003_config_snapshots.sql`:
+  - `config_blobs(hash PRIMARY KEY, content BLOB, size, encoding, created_at)`
+    for content-addressed deduplication;
+  - `config_snapshots` with server, collection/receipt times, agent version,
+    file count, total bytes, and content hash;
+  - `snapshot_files` with normalized path, blob hash, size, and mode, unique per
+    snapshot and cascading from the snapshot;
+  - cascade from `servers`, lookup indexes, and no seeded rows.
+- Agent API:
+  - `POST /api/v1/agent/snapshots` (`config:write`) accepting a bounded,
+    gzip-compressed snapshot (defaults: ≤ 4 MiB, ≤ 2,000 files, bounded paths);
+  - `GET /api/v1/agent/whoami` (`config:read`) returning the bound server and
+    scope for connectivity checks.
+- Admin API (administrator session):
+  - `GET /api/v1/servers/{id}/snapshots` — paginated metadata only;
+  - `GET /api/v1/snapshots/{id}` — file metadata only;
+  - `GET /api/v1/snapshots/{id}/files/{path}` — one file as
+    `text/plain; charset=utf-8` with `nosniff`.
+- Collection agent `cmd/configtwin-agent`:
+  - single static binary configured by flags/environment (server URL,
+    credential, allowlisted absolute paths, interval);
+  - reads only allowlisted files, hashes, compresses, and pushes with
+    `config:write`; supports `-once` and interval modes;
+  - never prints the credential and exits non-zero on error.
+- Tests:
+  - credential authorization matrix, rate-limit behavior, upload bounds, path
+    validation, deduplication, transaction rollback, server-deletion cascade,
+    secret non-leakage, and admin/agent route separation;
+  - smoke test: enroll → agent upload → admin metadata and file read →
+    restart persistence.
+- Documentation: README, SECURITY data/threat-model, PROGRESS, and AGENTS
+  invariants.
+
+### Acceptance criteria
+
+1. `go build ./cmd/healthsvc` and `go build ./cmd/configtwin-agent` succeed.
+2. `go vet ./...` is clean and every Go file is formatted.
+3. `go test ./... -count=1` and the smoke test pass.
+4. Login and enrollment redemption are rate limited and still return generic
+   failures.
+5. A `config:write` credential can upload a bounded snapshot; a `config:read`
+   credential cannot; revoked and deleted-server credentials are rejected on
+   every request.
+6. Snapshots are stored transactionally, deduplicated by content hash, and
+   cascade when their server is deleted.
+7. Snapshot content, raw credentials, and secrets never appear in logs, list
+   responses, or error bodies; file content requires an admin session.
+8. The agent pushes only allowlisted files and never echoes its credential.
+9. `docs/PROGRESS.md` records actual commands, results, files, and unresolved
+   issues.
+
+### Out of scope
+
+- Drift/comparison, baselines, remediation, remote execution, UI.
+- Credential expiry, full audit logging/UI, pagination beyond snapshot lists.
+- TLS termination in the service, CI/CD, public exposure.
+
+## Phase 04 — Drift Detection and Comparison
+
+**Status:** Defined; not started (2026-12-10).
+
+**Goal:** compare stored snapshots and report configuration drift.
+
+### Locked decisions
+
+- Baselines: compare against the server's previous snapshot and against an
+  explicitly promoted group baseline. Golden-template comparison is deferred.
+- Diffs are computed on read from stored blobs and are size-capped; no separate
+  diff table unless profiling requires one.
+
+### Deliverables
+
+- Migration `0004_baselines.sql`: group baseline designation and audit metadata,
+  with no seeded rows.
+- Comparison engine:
+  - per-file added/removed/changed classification;
+  - bounded line-level unified diff, with binary files compared by hash only;
+  - deterministic ordering.
+- Admin API:
+  - `GET /api/v1/servers/{id}/drift` (previous snapshot and group baseline);
+  - `GET /api/v1/server-groups/{id}/drift` (fleet summary);
+  - `POST /api/v1/snapshots/{id}/baseline` and `DELETE` to promote or clear a
+    group baseline.
+- Pagination and filtering for drift results.
+- Tests: identical snapshots, added/removed/changed files, binary files, empty
+  snapshots, capped large diffs, baseline authorization, and server-deletion
+  cleanup.
+- Documentation updates.
+
+### Acceptance criteria
+
+1. Build, vet, formatting, unit tests, and smoke test pass.
+2. Drift classification is deterministic and covered by fixtures.
+3. Diff output is bounded and never logged with content.
+4. Baseline changes are admin-only and survive restart.
+5. `docs/PROGRESS.md` records results and unresolved issues.
+
+### Out of scope
+
+- Automatic remediation or config push, approval workflows, UI, golden
+  templates.
+
+## Phase 05 — Minimal Web UI
+
+**Status:** Defined; not started (2026-12-10).
+
+**Goal:** let an administrator use the product without curl.
+
+### Deliverables
+
+- Server-rendered Go `html/template` UI for login/logout, dashboard, groups and
+  servers, enrollment tokens, credential metadata/rotate/revoke, snapshots, and
+  drift.
+- Strict CSP with a per-response nonce; no third-party scripts or CDNs.
+- CSRF token for cookie-authenticated unsafe requests, in addition to the
+  existing Origin check.
+- Generic error pages, escaped output, and no secrets in HTML.
+- Handler tests for authorization, CSRF, escaping/XSS fixtures, redirects,
+  secret non-leakage, and a smoke UI flow.
+
+### Acceptance criteria
+
+1. Every Phase 02–04 admin action is reachable in the UI with the same
+   authorization rules.
+2. No unescaped user content; CSP enforced; CSRF token required.
+3. Build, vet, formatting, unit tests, and smoke test pass.
+4. `docs/PROGRESS.md` records results and unresolved issues.
+
+### Out of scope
+
+- JavaScript frameworks, real-time updates, multi-user roles, theming.
+
+## Phase 06 — Operational Hardening and Public-Exposure Readiness
+
+**Status:** Defined; not started (2026-12-10).
+
+**Goal:** close the residual risks that block non-private deployment.
+
+### Deliverables
+
+- Audit events for login, enrollment, credential lifecycle, server/group
+  changes, snapshot ingestion, baseline changes, and admin content reads.
+- Credential expiry with per-request checks; optional administrator password
+  change.
+- Account lockout or progressive delay on top of Phase 03 rate limits.
+- MFA (TOTP) and a password-reset flow with a documented out-of-band delivery
+  decision.
+- Pagination and bulk operations for all list endpoints.
+- CI pipeline running formatting, vet, unit tests, smoke test, and static
+  deployment checks.
+- Container runtime verification (image build, Compose startup, in-container
+  migrations/bootstrap/volume persistence, production template validation), or
+  an explicitly accepted, documented waiver.
+- TLS-terminating reverse-proxy template and runbook; backup/restore procedure
+  with encryption at rest.
+- Re-review of the `docs/SECURITY.md` "Before any public exposure" list.
+
+### Acceptance criteria
+
+1. Every item in the SECURITY "Before any public exposure" list is implemented
+   or explicitly accepted as residual risk.
+2. CI passes on a clean checkout and blocks merges on failure.
+3. Container build/Compose/runtime results are recorded honestly.
+4. Build, vet, formatting, unit tests, and smoke test pass.
+5. `docs/PROGRESS.md` records results and unresolved issues.
+
+### Out of scope
+
+- Multi-tenant isolation, SSO/OIDC, HA clustering, remote remediation.
+
+## Delivery gates
+
+1. Container runtime verification from Phases 00–02 remains pending because no
+   Docker runtime is available. It must be completed, or explicitly waived as a
+   documented release blocker, before Phase 03 acceptance is declared met.
+2. No phase may be declared complete without local build, vet, formatting, unit
+   and smoke tests, and a `docs/PROGRESS.md` record.
+3. Phase 06 must complete before any non-private deployment.
+
 ## Future phases
 
-Not defined in this repository yet. Do not infer or begin a phase after Phase 02
-without an explicit instruction and an update to this roadmap.
+Phases after 06 — such as multi-user roles, SSO/OIDC, high availability, remote
+remediation, or multi-tenant isolation — are not defined. Do not infer or begin
+them without an explicit instruction and an update to this roadmap.
