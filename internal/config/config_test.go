@@ -41,6 +41,12 @@ func TestLoadFromDefaults(t *testing.T) {
 	if cfg.EnrollmentTTL != DefaultEnrollmentTTL {
 		t.Errorf("EnrollmentTTL = %v, want %v", cfg.EnrollmentTTL, DefaultEnrollmentTTL)
 	}
+	if cfg.LoginRateLimit != DefaultLoginRateLimit {
+		t.Errorf("LoginRateLimit = %d, want %d", cfg.LoginRateLimit, DefaultLoginRateLimit)
+	}
+	if cfg.EnrollmentRateLimit != DefaultEnrollmentRateLimit {
+		t.Errorf("EnrollmentRateLimit = %d, want %d", cfg.EnrollmentRateLimit, DefaultEnrollmentRateLimit)
+	}
 	if !strings.HasPrefix(cfg.ListenAddr, "127.0.0.1:") {
 		t.Errorf("default ListenAddr %q is not loopback-only", cfg.ListenAddr)
 	}
@@ -55,6 +61,8 @@ func TestLoadFromOverrides(t *testing.T) {
 		"SESSION_TTL":           "2h",
 		"SESSION_COOKIE_SECURE": "false",
 		"ENROLLMENT_TTL":        "30m",
+		"LOGIN_RATE_LIMIT":      "42",
+		"ENROLLMENT_RATE_LIMIT": "7",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom() error = %v", err)
@@ -81,6 +89,12 @@ func TestLoadFromOverrides(t *testing.T) {
 	if cfg.EnrollmentTTL != 30*time.Minute {
 		t.Errorf("EnrollmentTTL = %v", cfg.EnrollmentTTL)
 	}
+	if cfg.LoginRateLimit != 42 {
+		t.Errorf("LoginRateLimit = %d, want 42", cfg.LoginRateLimit)
+	}
+	if cfg.EnrollmentRateLimit != 7 {
+		t.Errorf("EnrollmentRateLimit = %d, want 7", cfg.EnrollmentRateLimit)
+	}
 }
 
 func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
@@ -92,6 +106,8 @@ func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
 		"SESSION_TTL":           "",
 		"SESSION_COOKIE_SECURE": " ",
 		"ENROLLMENT_TTL":        "",
+		"LOGIN_RATE_LIMIT":      " ",
+		"ENROLLMENT_RATE_LIMIT": "",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom() error = %v", err)
@@ -107,6 +123,9 @@ func TestLoadFromEmptyValuesUseDefaults(t *testing.T) {
 	}
 	if cfg.EnrollmentTTL != DefaultEnrollmentTTL {
 		t.Errorf("EnrollmentTTL = %v, want default", cfg.EnrollmentTTL)
+	}
+	if cfg.LoginRateLimit != DefaultLoginRateLimit || cfg.EnrollmentRateLimit != DefaultEnrollmentRateLimit {
+		t.Errorf("rate-limit defaults not applied: %+v", cfg)
 	}
 }
 
@@ -172,6 +191,30 @@ func TestLoadFromInvalidEnrollmentTTL(t *testing.T) {
 			_, err := LoadFrom(lookupFrom(map[string]string{"ENROLLMENT_TTL": value}))
 			if err == nil {
 				t.Fatalf("LoadFrom() with ENROLLMENT_TTL=%q returned no error", value)
+			}
+		})
+	}
+}
+
+func TestLoadFromInvalidRateLimits(t *testing.T) {
+	tests := []struct {
+		key   string
+		value string
+	}{
+		{"LOGIN_RATE_LIMIT", "many"},
+		{"LOGIN_RATE_LIMIT", "0"},
+		{"LOGIN_RATE_LIMIT", "-1"},
+		{"LOGIN_RATE_LIMIT", "1001"},
+		{"ENROLLMENT_RATE_LIMIT", "soon"},
+		{"ENROLLMENT_RATE_LIMIT", "0"},
+		{"ENROLLMENT_RATE_LIMIT", "1001"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.key+"="+test.value, func(t *testing.T) {
+			_, err := LoadFrom(lookupFrom(map[string]string{test.key: test.value}))
+			if err == nil {
+				t.Fatalf("LoadFrom() with %s=%q returned no error", test.key, test.value)
 			}
 		})
 	}

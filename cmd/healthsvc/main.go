@@ -137,11 +137,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	handler, err := httpapi.New(httpapi.Options{
-		Health:        healthHandler,
-		Auth:          authService,
-		Servers:       serverService,
-		Logger:        logger,
-		SecureCookies: cfg.SecureCookies,
+		Health:              healthHandler,
+		Auth:                authService,
+		Servers:             serverService,
+		Logger:              logger,
+		SecureCookies:       cfg.SecureCookies,
+		LoginRateLimit:      cfg.LoginRateLimit,
+		EnrollmentRateLimit: cfg.EnrollmentRateLimit,
 	})
 	if err != nil {
 		logger.Error("could not build HTTP handler", "error", err)

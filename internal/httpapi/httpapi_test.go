@@ -43,8 +43,10 @@ type fixture struct {
 }
 
 type fixtureOptions struct {
-	probeErr      error
-	secureCookies bool
+	probeErr            error
+	secureCookies       bool
+	loginRateLimit      int
+	enrollmentRateLimit int
 }
 
 func newFixture(t *testing.T, options fixtureOptions) *fixture {
@@ -81,10 +83,12 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 	}
 
 	handler, err := httpapi.New(httpapi.Options{
-		Health:        healthHandler,
-		Auth:          service,
-		Servers:       serverService,
-		SecureCookies: options.secureCookies,
+		Health:              healthHandler,
+		Auth:                service,
+		Servers:             serverService,
+		SecureCookies:       options.secureCookies,
+		LoginRateLimit:      options.loginRateLimit,
+		EnrollmentRateLimit: options.enrollmentRateLimit,
 	})
 	if err != nil {
 		t.Fatalf("httpapi.New() error = %v", err)

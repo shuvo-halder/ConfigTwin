@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"configtwin/internal/ratelimit"
 )
 
 const (
@@ -29,6 +31,10 @@ const (
 	// DefaultEnrollmentTTL is the lifetime of a one-time server enrollment
 	// token.
 	DefaultEnrollmentTTL = 15 * time.Minute
+	// DefaultLoginRateLimit and DefaultEnrollmentRateLimit are per-minute
+	// request limits for the unauthenticated endpoints.
+	DefaultLoginRateLimit      = ratelimit.DefaultLimit
+	DefaultEnrollmentRateLimit = ratelimit.DefaultLimit
 
 	// MinSessionTTL and MaxSessionTTL bound the session lifetime.
 	MinSessionTTL = 5 * time.Minute
@@ -47,6 +53,10 @@ type Config struct {
 	SessionTTL      time.Duration
 	SecureCookies   bool
 	EnrollmentTTL   time.Duration
+	// LoginRateLimit and EnrollmentRateLimit are requests per minute for the
+	// corresponding unauthenticated endpoints.
+	LoginRateLimit      int
+	EnrollmentRateLimit int
 }
 
 // Load reads configuration from the process environment.
@@ -121,7 +131,35 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	}
 	cfg.EnrollmentTTL = enrollmentTTL
 
+	loginLimit, err := parseRateLimit(lookup, "LOGIN_RATE_LIMIT", DefaultLoginRateLimit)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.LoginRateLimit = loginLimit
+
+	enrollmentLimit, err := parseRateLimit(lookup, "ENROLLMENT_RATE_LIMIT", DefaultEnrollmentRateLimit)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EnrollmentRateLimit = enrollmentLimit
+
 	return cfg, nil
+}
+
+func parseRateLimit(lookup func(string) (string, bool), key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(envOr(lookup, key, strconv.Itoa(fallback)))
+
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s %q must be an integer", key, raw)
+	}
+	if value < ratelimit.MinLimit || value > ratelimit.MaxLimit {
+		return 0, fmt.Errorf(
+			"config: %s must be between %d and %d, got %q",
+			key, ratelimit.MinLimit, ratelimit.MaxLimit, raw,
+		)
+	}
+	return value, nil
 }
 
 func envOr(lookup func(string) (string, bool), key, fallback string) string {

@@ -285,6 +285,10 @@ func (h *handler) redeemEnrollment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.allowEnrollment(w, r, request.Token) {
+		return
+	}
+
 	redemption, err := h.servers.RedeemEnrollment(r.Context(), request.Token)
 	if err != nil {
 		h.writeServerError(w, err)

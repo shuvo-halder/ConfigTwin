@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"configtwin/internal/auth"
+	"configtwin/internal/ratelimit"
 	"configtwin/internal/servermgmt"
 )
 
@@ -32,14 +33,21 @@ type Options struct {
 	Servers       *servermgmt.Service
 	Logger        *slog.Logger
 	SecureCookies bool
+	// LoginRateLimit and EnrollmentRateLimit are per-minute request limits for
+	// the corresponding unauthenticated endpoints. Non-positive values use the
+	// default.
+	LoginRateLimit      int
+	EnrollmentRateLimit int
 }
 
 type handler struct {
-	health        http.Handler
-	auth          *auth.Service
-	servers       *servermgmt.Service
-	logger        *slog.Logger
-	secureCookies bool
+	health            http.Handler
+	auth              *auth.Service
+	servers           *servermgmt.Service
+	logger            *slog.Logger
+	secureCookies     bool
+	loginLimiter      *ratelimit.Limiter
+	enrollmentLimiter *ratelimit.Limiter
 }
 
 type userResponse struct {
@@ -76,12 +84,23 @@ func New(options Options) (http.Handler, error) {
 		logger = slog.Default()
 	}
 
+	loginLimit := options.LoginRateLimit
+	if loginLimit <= 0 {
+		loginLimit = ratelimit.DefaultLimit
+	}
+	enrollmentLimit := options.EnrollmentRateLimit
+	if enrollmentLimit <= 0 {
+		enrollmentLimit = ratelimit.DefaultLimit
+	}
+
 	h := &handler{
-		health:        options.Health,
-		auth:          options.Auth,
-		servers:       options.Servers,
-		logger:        logger,
-		secureCookies: options.SecureCookies,
+		health:            options.Health,
+		auth:              options.Auth,
+		servers:           options.Servers,
+		logger:            logger,
+		secureCookies:     options.SecureCookies,
+		loginLimiter:      ratelimit.New(loginLimit, rateLimitWindow),
+		enrollmentLimiter: ratelimit.New(enrollmentLimit, rateLimitWindow),
 	}
 
 	mux := http.NewServeMux()
@@ -132,6 +151,10 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if !h.allowLogin(w, r, request.Email) {
 		return
 	}
 
