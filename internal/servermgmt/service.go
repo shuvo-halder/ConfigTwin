@@ -39,6 +39,9 @@ var (
 	ErrInvalidScope      = errors.New("servermgmt: invalid scope")
 	ErrEnrollmentInvalid = errors.New("servermgmt: enrollment token is invalid or expired")
 	ErrCredentialRevoked = errors.New("servermgmt: credential is already revoked")
+	// ErrCredentialInvalid covers unknown, revoked, wrong-scope, and
+	// deleted-server credentials. Callers must return one generic response.
+	ErrCredentialInvalid = errors.New("servermgmt: credential is invalid")
 )
 
 // Group is a logical group of registered servers.
@@ -86,6 +89,13 @@ type Redemption struct {
 	Server           Server
 	Credential       Credential
 	CredentialSecret string
+}
+
+// CredentialIdentity is the authenticated server and credential behind a
+// presented credential secret.
+type CredentialIdentity struct {
+	Server     Server
+	Credential Credential
 }
 
 // Service provides server-management operations backed by SQLite.
@@ -634,6 +644,73 @@ func (s *Service) RevokeCredential(ctx context.Context, credentialID string) err
 		return fmt.Errorf("servermgmt: check credential existence: %w", err)
 	}
 	return nil
+}
+
+// AuthenticateCredential resolves a presented credential secret, verifies that
+// it is active, belongs to an existing server, and carries the required scope.
+// Unknown, revoked, wrong-scope, and deleted-server credentials all return
+// ErrCredentialInvalid.
+func (s *Service) AuthenticateCredential(ctx context.Context, rawSecret, requiredScope string) (CredentialIdentity, error) {
+	scope := strings.TrimSpace(requiredScope)
+	if err := ValidateScope(scope); err != nil {
+		return CredentialIdentity{}, err
+	}
+	secret := strings.TrimSpace(rawSecret)
+	if secret == "" {
+		return CredentialIdentity{}, ErrCredentialInvalid
+	}
+
+	var (
+		identity             CredentialIdentity
+		credentialCreatedAt  int64
+		credentialRevokedAt  sql.NullInt64
+		credentialReplacedBy sql.NullString
+		serverGroupID        sql.NullString
+		serverCreatedAt      int64
+		serverUpdatedAt      int64
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			c.id, c.server_id, c.scope, c.created_at, c.revoked_at, c.replaced_by,
+			s.id, s.name, s.group_id, s.description, s.created_at, s.updated_at
+		FROM server_credentials c
+		JOIN servers s ON s.id = c.server_id
+		WHERE c.credential_hash = ?
+	`, hashToken(secret)).Scan(
+		&identity.Credential.ID,
+		&identity.Credential.ServerID,
+		&identity.Credential.Scope,
+		&credentialCreatedAt,
+		&credentialRevokedAt,
+		&credentialReplacedBy,
+		&identity.Server.ID,
+		&identity.Server.Name,
+		&serverGroupID,
+		&identity.Server.Description,
+		&serverCreatedAt,
+		&serverUpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CredentialIdentity{}, ErrCredentialInvalid
+	}
+	if err != nil {
+		return CredentialIdentity{}, fmt.Errorf("servermgmt: authenticate credential: %w", err)
+	}
+
+	if credentialRevokedAt.Valid || identity.Credential.Scope != scope {
+		return CredentialIdentity{}, ErrCredentialInvalid
+	}
+
+	identity.Credential.CreatedAt = time.Unix(credentialCreatedAt, 0).UTC()
+	if credentialReplacedBy.Valid {
+		identity.Credential.ReplacedBy = &credentialReplacedBy.String
+	}
+	if serverGroupID.Valid {
+		identity.Server.GroupID = &serverGroupID.String
+	}
+	identity.Server.CreatedAt = time.Unix(serverCreatedAt, 0).UTC()
+	identity.Server.UpdatedAt = time.Unix(serverUpdatedAt, 0).UTC()
+	return identity, nil
 }
 
 // PurgeExpiredEnrollmentTokens removes enrollment tokens whose lifetime has

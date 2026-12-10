@@ -130,6 +130,8 @@ func New(options Options) (http.Handler, error) {
 	mux.Handle("POST /api/v1/credentials/{id}/rotate", h.requireAdmin(h.rotateCredential))
 	mux.Handle("POST /api/v1/credentials/{id}/revoke", h.requireAdmin(h.revokeCredential))
 
+	mux.Handle("GET /api/v1/agent/whoami", h.requireCredential(servermgmt.ScopeConfigRead, h.agentWhoami))
+
 	return securityHeaders(sameOrigin(mux)), nil
 }
 

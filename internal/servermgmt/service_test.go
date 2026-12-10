@@ -455,6 +455,80 @@ func TestCredentialLifecycle(t *testing.T) {
 	}
 }
 
+func TestAuthenticateCredential(t *testing.T) {
+	service, _ := newTestService(t)
+	ctx := context.Background()
+
+	server := mustCreateServer(t, service, "web-1", nil)
+	readSecret, readCredential, err := service.IssueCredential(ctx, server.ID, ScopeConfigRead)
+	if err != nil {
+		t.Fatalf("IssueCredential() error = %v", err)
+	}
+
+	identity, err := service.AuthenticateCredential(ctx, readSecret, ScopeConfigRead)
+	if err != nil {
+		t.Fatalf("AuthenticateCredential() error = %v", err)
+	}
+	if identity.Server.ID != server.ID || identity.Server.Name != server.Name {
+		t.Errorf("identity server = %+v, want %+v", identity.Server, server)
+	}
+	if identity.Credential.ID != readCredential.ID || identity.Credential.Scope != ScopeConfigRead {
+		t.Errorf("identity credential = %+v, want %+v", identity.Credential, readCredential)
+	}
+	if identity.Credential.CreatedAt.IsZero() || identity.Server.CreatedAt.IsZero() {
+		t.Error("identity timestamps are zero")
+	}
+
+	for name, test := range map[string]struct {
+		secret string
+		scope  string
+		want   error
+	}{
+		"wrong scope":   {readSecret, ScopeConfigWrite, ErrCredentialInvalid},
+		"unknown":       {"unknown-secret", ScopeConfigRead, ErrCredentialInvalid},
+		"empty":         {"   ", ScopeConfigRead, ErrCredentialInvalid},
+		"invalid scope": {readSecret, "admin", ErrInvalidScope},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := service.AuthenticateCredential(ctx, test.secret, test.scope); !errors.Is(err, test.want) {
+				t.Fatalf("AuthenticateCredential() error = %v, want %v", err, test.want)
+			}
+		})
+	}
+
+	if err := service.RevokeCredential(ctx, readCredential.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AuthenticateCredential(ctx, readSecret, ScopeConfigRead); !errors.Is(err, ErrCredentialInvalid) {
+		t.Fatalf("revoked AuthenticateCredential() error = %v, want ErrCredentialInvalid", err)
+	}
+
+	writeSecret, writeCredential, err := service.IssueCredential(ctx, server.ID, ScopeConfigWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementSecret, replacement, err := service.RotateCredential(ctx, writeCredential.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AuthenticateCredential(ctx, writeSecret, ScopeConfigWrite); !errors.Is(err, ErrCredentialInvalid) {
+		t.Fatalf("rotated AuthenticateCredential() error = %v, want ErrCredentialInvalid", err)
+	}
+	if _, err := service.AuthenticateCredential(ctx, replacementSecret, ScopeConfigWrite); err != nil {
+		t.Fatalf("replacement AuthenticateCredential() error = %v", err)
+	}
+	if replacement.Scope != ScopeConfigWrite {
+		t.Errorf("replacement scope = %q", replacement.Scope)
+	}
+
+	if err := service.DeleteServer(ctx, server.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AuthenticateCredential(ctx, replacementSecret, ScopeConfigWrite); !errors.Is(err, ErrCredentialInvalid) {
+		t.Fatalf("deleted-server AuthenticateCredential() error = %v, want ErrCredentialInvalid", err)
+	}
+}
+
 func TestNewServiceValidation(t *testing.T) {
 	service, db := newTestService(t)
 	_ = service
