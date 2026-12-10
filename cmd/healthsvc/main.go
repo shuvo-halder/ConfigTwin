@@ -23,6 +23,7 @@ import (
 	"configtwin/internal/health"
 	"configtwin/internal/httpapi"
 	"configtwin/internal/servermgmt"
+	"configtwin/internal/snapshots"
 	"configtwin/internal/storage"
 )
 
@@ -110,6 +111,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	snapshotService, err := snapshots.NewService(db.SQL())
+	if err != nil {
+		logger.Error("could not initialise snapshot storage", "error", err)
+		return 1
+	}
+
 	purgeCtx, cancelPurge := context.WithTimeout(context.Background(), startupPurgeTimeout)
 	removed, err := authService.PurgeExpiredSessions(purgeCtx)
 	if err != nil {
@@ -118,11 +125,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		logger.Info("purged expired sessions", "count", removed)
 	}
 	removedTokens, err := serverService.PurgeExpiredEnrollmentTokens(purgeCtx)
-	cancelPurge()
 	if err != nil {
 		logger.Warn("could not purge expired enrollment tokens", "error", err)
 	} else if removedTokens > 0 {
 		logger.Info("purged expired enrollment tokens", "count", removedTokens)
+	}
+	removedBlobs, err := snapshotService.PurgeOrphanBlobs(purgeCtx)
+	cancelPurge()
+	if err != nil {
+		logger.Warn("could not purge orphan snapshot blobs", "error", err)
+	} else if removedBlobs > 0 {
+		logger.Info("purged orphan snapshot blobs", "count", removedBlobs)
 	}
 
 	healthHandler, err := health.New(health.Options{
@@ -140,6 +153,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Health:              healthHandler,
 		Auth:                authService,
 		Servers:             serverService,
+		Snapshots:           snapshotService,
 		Logger:              logger,
 		SecureCookies:       cfg.SecureCookies,
 		LoginRateLimit:      cfg.LoginRateLimit,
@@ -184,6 +198,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		"instance_id", instanceID,
 		"session_ttl", cfg.SessionTTL.String(),
 		"enrollment_ttl", cfg.EnrollmentTTL.String(),
+		"login_rate_limit", cfg.LoginRateLimit,
+		"enrollment_rate_limit", cfg.EnrollmentRateLimit,
 		"secure_cookies", cfg.SecureCookies,
 	)
 

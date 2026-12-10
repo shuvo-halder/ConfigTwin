@@ -20,6 +20,7 @@ import (
 	"configtwin/internal/health"
 	"configtwin/internal/httpapi"
 	"configtwin/internal/servermgmt"
+	"configtwin/internal/snapshots"
 )
 
 const (
@@ -34,12 +35,13 @@ type probeFunc func() error
 func (f probeFunc) Probe() error { return f() }
 
 type fixture struct {
-	server  *httptest.Server
-	handler http.Handler
-	service *auth.Service
-	servers *servermgmt.Service
-	db      *database.DB
-	client  *http.Client
+	server    *httptest.Server
+	handler   http.Handler
+	service   *auth.Service
+	servers   *servermgmt.Service
+	snapshots *snapshots.Service
+	db        *database.DB
+	client    *http.Client
 }
 
 type fixtureOptions struct {
@@ -72,6 +74,11 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 		t.Fatalf("servermgmt.NewService() error = %v", err)
 	}
 
+	snapshotService, err := snapshots.NewService(db.SQL())
+	if err != nil {
+		t.Fatalf("snapshots.NewService() error = %v", err)
+	}
+
 	healthHandler, err := health.New(health.Options{
 		Service:    "configtwin-test",
 		Version:    "test",
@@ -86,6 +93,7 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 		Health:              healthHandler,
 		Auth:                service,
 		Servers:             serverService,
+		Snapshots:           snapshotService,
 		SecureCookies:       options.secureCookies,
 		LoginRateLimit:      options.loginRateLimit,
 		EnrollmentRateLimit: options.enrollmentRateLimit,
@@ -103,12 +111,13 @@ func newFixture(t *testing.T, options fixtureOptions) *fixture {
 	}
 
 	return &fixture{
-		server:  server,
-		handler: handler,
-		service: service,
-		servers: serverService,
-		db:      db,
-		client:  &http.Client{Jar: jar, Timeout: 5 * time.Second},
+		server:    server,
+		handler:   handler,
+		service:   service,
+		servers:   serverService,
+		snapshots: snapshotService,
+		db:        db,
+		client:    &http.Client{Jar: jar, Timeout: 5 * time.Second},
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"configtwin/internal/auth"
 	"configtwin/internal/ratelimit"
 	"configtwin/internal/servermgmt"
+	"configtwin/internal/snapshots"
 )
 
 const (
@@ -31,6 +32,7 @@ type Options struct {
 	Health        http.Handler
 	Auth          *auth.Service
 	Servers       *servermgmt.Service
+	Snapshots     *snapshots.Service
 	Logger        *slog.Logger
 	SecureCookies bool
 	// LoginRateLimit and EnrollmentRateLimit are per-minute request limits for
@@ -44,6 +46,7 @@ type handler struct {
 	health            http.Handler
 	auth              *auth.Service
 	servers           *servermgmt.Service
+	snapshots         *snapshots.Service
 	logger            *slog.Logger
 	secureCookies     bool
 	loginLimiter      *ratelimit.Limiter
@@ -78,6 +81,9 @@ func New(options Options) (http.Handler, error) {
 	if options.Servers == nil {
 		return nil, fmt.Errorf("httpapi: server management service is required")
 	}
+	if options.Snapshots == nil {
+		return nil, fmt.Errorf("httpapi: snapshot service is required")
+	}
 
 	logger := options.Logger
 	if logger == nil {
@@ -97,6 +103,7 @@ func New(options Options) (http.Handler, error) {
 		health:            options.Health,
 		auth:              options.Auth,
 		servers:           options.Servers,
+		snapshots:         options.Snapshots,
 		logger:            logger,
 		secureCookies:     options.SecureCookies,
 		loginLimiter:      ratelimit.New(loginLimit, rateLimitWindow),
@@ -131,6 +138,11 @@ func New(options Options) (http.Handler, error) {
 	mux.Handle("POST /api/v1/credentials/{id}/revoke", h.requireAdmin(h.revokeCredential))
 
 	mux.Handle("GET /api/v1/agent/whoami", h.requireCredential(servermgmt.ScopeConfigRead, h.agentWhoami))
+	mux.Handle("POST /api/v1/agent/snapshots", h.requireCredential(servermgmt.ScopeConfigWrite, h.uploadSnapshot))
+
+	mux.Handle("GET /api/v1/servers/{id}/snapshots", h.requireAdmin(h.listServerSnapshots))
+	mux.Handle("GET /api/v1/snapshots/{id}", h.requireAdmin(h.getSnapshot))
+	mux.Handle("GET /api/v1/snapshots/{id}/files/{path...}", h.requireAdmin(h.getSnapshotFile))
 
 	return securityHeaders(sameOrigin(mux)), nil
 }
