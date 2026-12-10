@@ -1,6 +1,6 @@
 -- Phase 03: content-addressed configuration snapshots uploaded by enrolled
--- agents. Raw credential secrets are never stored here; blobs are deduplicated
--- by SHA-256 and snapshots cascade when their server is deleted.
+-- agents. Credential material is never stored here; blobs are deduplicated by
+-- SHA-256 and snapshots cascade when their server is deleted.
 
 CREATE TABLE config_blobs (
     hash       TEXT PRIMARY KEY,

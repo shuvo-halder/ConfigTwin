@@ -236,6 +236,13 @@ func TestUploadValidation(t *testing.T) {
 	if snapshots != 0 {
 		t.Errorf("invalid uploads stored %d snapshots", snapshots)
 	}
+	var blobs int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM config_blobs`).Scan(&blobs); err != nil {
+		t.Fatal(err)
+	}
+	if blobs != 0 {
+		t.Errorf("invalid uploads stored %d blobs", blobs)
+	}
 
 	if _, err := service.Upload(ctx, "missing", Upload{}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Upload(missing server) error = %v, want ErrNotFound", err)

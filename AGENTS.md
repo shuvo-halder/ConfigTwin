@@ -2,12 +2,14 @@
 
 ## Current state
 
-**Phase 02 — Server Management** is the implemented phase. The code contains the
-Phase 00 deployment foundation, Phase 01 authentication/sessions, and Phase 02
-server registration, groups, one-time enrollment, and scoped credential
-management. `docs/ROADMAP.md` now defines Phase 03 (agent channel and
-configuration collection), Phase 04 (drift detection), Phase 05 (minimal UI), and
-Phase 06 (operational hardening), but none of them is implemented. Do not
+**Phase 03 — Agent Channel and Configuration Collection** is the implemented
+phase. The code contains the Phase 00 deployment foundation, Phase 01
+authentication/sessions, Phase 02 server registration, groups, one-time
+enrollment, and scoped credential management, and Phase 03 credential
+authentication, rate limiting, bounded content-addressed snapshot storage, the
+agent/admin snapshot APIs, and the push-only collection agent.
+`docs/ROADMAP.md` also defines Phase 04 (drift detection), Phase 05 (minimal UI),
+and Phase 06 (operational hardening), but none of them is implemented. Do not
 implement a later phase without an explicit instruction and its recorded
 acceptance criteria and security review.
 
@@ -16,6 +18,7 @@ acceptance criteria and security review.
 | Task | Command |
 |------|---------|
 | Run locally | `go run ./cmd/healthsvc` |
+| Run the collector once | `go run ./cmd/configtwin-agent -server <url> -paths <abs-path,...> -once` |
 | Create initial admin | `go run ./cmd/healthsvc -create-admin` (email then password on stdin) |
 | Unit tests | `go test ./... -count=1` |
 | Smoke test | `go test -tags=smoke -count=1 ./test/smoke` |
@@ -26,16 +29,20 @@ acceptance criteria and security review.
 
 Defaults: `LISTEN_ADDR=127.0.0.1:8080`, `DATA_DIR=./data`,
 `DB_PATH=./data/configtwin.db`, `SHUTDOWN_TIMEOUT=10s`,
-`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`, `ENROLLMENT_TTL=15m`.
+`SESSION_TTL=12h`, `SESSION_COOKIE_SECURE=true`, `ENROLLMENT_TTL=15m`,
+`LOGIN_RATE_LIMIT=10`, `ENROLLMENT_RATE_LIMIT=10`.
 
 ## Layout
 
 - `cmd/healthsvc` — process wiring, flags, graceful shutdown, healthcheck mode.
+- `cmd/configtwin-agent` — push-only allowlisted configuration collector.
 - `internal/config` — environment parsing and validation.
 - `internal/database` — SQLite connection, embedded migrations, checksums.
 - `internal/health` — HTTP handlers and response/security headers.
 - `internal/auth` — password hashing, initial admin, users, sessions.
 - `internal/servermgmt` — server groups, registration, enrollment, credentials.
+- `internal/snapshots` — content-addressed snapshot storage and retrieval.
+- `internal/ratelimit` — in-memory token buckets for unauthenticated endpoints.
 - `internal/httpapi` — top-level routing, JSON API, cookie/CSRF controls.
 - `internal/storage` — data-directory probe and persistent instance ID.
 - `test/smoke` — end-to-end binary test behind the `smoke` build tag.
@@ -78,8 +85,22 @@ own review and tests:
     token atomically before issuing a credential.
 15. Credential rotation must revoke the old credential and issue the replacement
     atomically. Revocation must remain idempotent.
-16. Supported scopes are exactly `config:read` and `config:write`. Do not add a
-    credential-use endpoint without a later phase and its own review.
+16. Supported scopes are exactly `config:read` and `config:write`.
+    `config:write` is required for snapshot upload; `config:read` for
+    credential-authenticated connectivity checks.
+17. Agent requests authenticate with `Authorization: Bearer <secret>`.
+    Unknown, revoked, wrong-scope, and deleted-server credentials return one
+    generic `401`; the presented secret is never logged.
+18. Snapshot metadata and file content require an admin session. Agent and list
+    responses never include file content, and logs/errors never include captured
+    configuration.
+19. Snapshot uploads stay bounded: 6 MiB compressed, 8 MiB decompressed, 4 MiB
+    total content, 1 MiB per file, 2,000 files, and 1,024 bytes per normalized
+    path. Reject control characters and `..` segments.
+20. Snapshot content is stored as-is and may contain secrets. Never commit,
+    print, or attach it; the data volume and backups must be encrypted.
+21. Login and enrollment redemption stay rate limited with bounded per-minute
+    configuration and generic `429` responses.
 
 ## Change discipline
 
@@ -132,5 +153,24 @@ own review and tests:
   idempotent; server deletion cascades tokens and credentials.
 - Server-management endpoints require an admin session, CSRF origin checks
   still apply, and secrets never appear in lists, logs, or errors.
+- Unit tests, vet, formatting, and the local smoke test pass.
+- `docs/PROGRESS.md` records actual results and unresolved issues.
+
+## Phase 03 definition of done
+
+- Login and enrollment redemption are rate limited with generic `429` responses
+  and bounded configuration.
+- Server credentials authenticate agent requests by hash with a constant-time
+  verification and one generic `401` for every invalid case.
+- Migration 0003 creates content-addressed blobs, snapshots, and file rows
+  idempotently, cascades from servers, and seeds no data.
+- A `config:write` credential can upload a bounded snapshot; `config:read`
+  cannot. Revoked and deleted-server credentials are rejected.
+- Uploads are transactional, deduplicated by content hash, and bounded by
+  request, content, file-count, and path limits.
+- Snapshot metadata and file content require an admin session; captured content,
+  raw credentials, and secrets never appear in lists, logs, or error bodies.
+- `cmd/configtwin-agent` collects only allowlisted absolute paths, supports
+  `-once` and interval modes, and never echoes its credential.
 - Unit tests, vet, formatting, and the local smoke test pass.
 - `docs/PROGRESS.md` records actual results and unresolved issues.

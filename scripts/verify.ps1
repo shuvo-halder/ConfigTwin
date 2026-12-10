@@ -1,5 +1,5 @@
-#!/usr/bin/env pwsh
-# Local verification for Phase 02. Requires Go; Docker is optional and not used.
+﻿#!/usr/bin/env pwsh
+# Local verification for Phase 03. Requires Go; Docker is optional and not used.
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -20,6 +20,11 @@ if ($LASTEXITCODE -ne 0) {
     throw "go vet failed"
 }
 
+& go build ./...
+if ($LASTEXITCODE -ne 0) {
+    throw "go build failed"
+}
+
 & go test ./... -count=1
 if ($LASTEXITCODE -ne 0) {
     throw "unit tests failed"
@@ -30,4 +35,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "smoke test failed"
 }
 
-Write-Host "All local Phase 02 checks passed."
+Write-Host "All local Phase 03 checks passed."

@@ -10,7 +10,7 @@ has passed; it does not mean container runtime verification has been done.
 | 00 | Deployment foundation | Implemented — local verification passed; container runtime pending |
 | 01 | Core backend foundation | Implemented — local verification passed; container runtime pending |
 | 02 | Server management | Implemented — local verification passed; container runtime pending |
-| 03 | Agent channel and configuration collection | Defined — not started |
+| 03 | Agent channel and configuration collection | Implemented — local verification passed; container runtime pending |
 | 04 | Drift detection and comparison | Defined — not started |
 | 05 | Minimal web UI | Defined — not started |
 | 06 | Operational hardening | Defined — not started |
@@ -221,7 +221,8 @@ implementing configuration collection or comparison.
 
 ## Phase 03 — Agent Channel and Configuration Collection
 
-**Status:** Defined; not started (2026-12-10).
+**Status:** Implemented; local verification recorded in `docs/PROGRESS.md`
+(2026-12-10). Container runtime verification remains pending.
 
 **Goal:** let an enrolled server authenticate with its credential and upload
 bounded, allowlisted configuration snapshots that an administrator can inspect,

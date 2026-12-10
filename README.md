@@ -1,11 +1,13 @@
 # ConfigTwin
 
-ConfigTwin is currently at **Phase 02 — Server Management**. It contains a
-hardened Go service with health probes, embedded SQLite migrations, secure
-initial-administrator bootstrap, password authentication, database-backed
-sessions, server groups, server registration, one-time enrollment, and scoped
-credential rotation/revocation. Configuration collection/comparison, a UI, and
-later phases are not implemented.
+ConfigTwin is currently at **Phase 03 — Agent Channel and Configuration
+Collection**. It contains a hardened Go service with health probes, embedded
+SQLite migrations, secure initial-administrator bootstrap, password
+authentication, database-backed sessions, server groups, server registration,
+one-time enrollment, scoped credential rotation/revocation, rate-limited
+unauthenticated endpoints, and bounded, content-addressed configuration snapshot
+collection from a push-only Go agent. Drift detection/comparison, a UI, and later
+phases are not implemented.
 
 ## Endpoints
 
@@ -25,6 +27,11 @@ later phases are not implemented.
 | `GET/POST /api/v1/servers/{id}/credentials` | List metadata or issue a credential | Session cookie |
 | `POST /api/v1/credentials/{id}/rotate` | Rotate a credential and revoke the old one | Session cookie |
 | `POST /api/v1/credentials/{id}/revoke` | Revoke a credential | Session cookie |
+| `GET /api/v1/agent/whoami` | Return the credential's server and scope | Server credential (`config:read`) |
+| `POST /api/v1/agent/snapshots` | Upload a bounded configuration snapshot | Server credential (`config:write`) |
+| `GET /api/v1/servers/{id}/snapshots` | List snapshot metadata (paginated) | Session cookie |
+| `GET /api/v1/snapshots/{id}` | Return snapshot and file metadata | Session cookie |
+| `GET /api/v1/snapshots/{id}/files/{path}` | Return one collected file | Session cookie |
 
 The health endpoints are **unauthenticated by design**. They must only be
 reachable on loopback or a private container network. See
@@ -68,6 +75,8 @@ password.
 | `SESSION_TTL` | `12h` | Absolute session lifetime, from `5m` to `30d`. |
 | `SESSION_COOKIE_SECURE` | `true` | Require HTTPS for the session cookie. Development Compose sets `false` for loopback HTTP. |
 | `ENROLLMENT_TTL` | `15m` | One-time enrollment-token lifetime, from `1m` to `24h`. |
+| `LOGIN_RATE_LIMIT` | `10` | Login requests per minute per client address and per account, from `1` to `1000`. |
+| `ENROLLMENT_RATE_LIMIT` | `10` | Redemption requests per minute per client address and per token prefix, from `1` to `1000`. |
 
 Empty values fall back to defaults. Invalid addresses, ports, durations, or
 boolean values stop startup with a non-zero exit code.
@@ -138,8 +147,11 @@ A typical enrollment flow:
    The response contains the server, credential metadata, and a `secret` shown
    only once. Store it securely; the database keeps only its SHA-256 hash.
 
-Supported scopes are `config:read` and `config:write`. There is no endpoint yet
-that accepts a server credential; that belongs to a later phase.
+Supported scopes are `config:read` and `config:write`. Credentials are presented
+as `Authorization: Bearer <secret>`; the service resolves them by SHA-256 hash
+and returns the same generic `401` for unknown, revoked, wrong-scope, and
+deleted-server credentials. Login and enrollment redemption are rate limited and
+return `429` with `Retry-After` when the per-minute budget is exhausted.
 
 Credential metadata can be listed without exposing secrets:
 
@@ -165,6 +177,42 @@ curl -b cookies.txt -X POST \
 Enrollment tokens expire after `ENROLLMENT_TTL`, are single-use, and are
 removed best-effort at startup once expired. Credentials do not expire
 automatically; rotate or revoke them explicitly.
+
+## Agent collection
+
+`cmd/configtwin-agent` is a push-only collector. It reads only the absolute file
+paths you pass it, gzip-compresses a JSON snapshot, and uploads it with a
+`config:write` credential. The service never connects back to the server and
+never executes remote commands.
+
+```sh
+go build -o configtwin-agent ./cmd/configtwin-agent
+CONFIGTWIN_CREDENTIAL='<placeholder-secret>' ./configtwin-agent \
+  -server http://127.0.0.1:8080 \
+  -paths /etc/app/config.yaml,/etc/app/secrets.env \
+  -interval 15m
+```
+
+| Flag | Description |
+|------|-------------|
+| `-server` | ConfigTwin base URL (required). |
+| `-credential` | Server credential; prefer the `CONFIGTWIN_CREDENTIAL` environment variable. |
+| `-paths` | Comma-separated allowlisted absolute file paths (required). |
+| `-interval` | Collection interval; `0` collects once. |
+| `-once` | Collect once even when `-interval` is set. |
+| `-timeout` | HTTP request timeout, default `30s`. |
+| `-version` | Print the build version and exit. |
+
+Limits are enforced by both the agent and the service: at most 4 MiB of
+uncompressed content per snapshot, 1 MiB per file, 2,000 files, and 1,024 bytes
+per normalized path. Identical file content is stored once as a content-addressed
+blob. Snapshot metadata and file content are readable only through an
+administrator session; file content is served as `text/plain; charset=utf-8`
+when valid UTF-8 and `application/octet-stream` otherwise, always with
+`X-Content-Type-Options: nosniff`.
+
+Snapshot content is stored **as-is** and may contain secrets. Encrypt the data
+volume and backups; redaction and client-side encryption are out of scope.
 
 ## Local development
 
@@ -204,11 +252,12 @@ Or run everything:
 sh scripts/verify.sh
 ```
 
-The smoke test builds the real binary, bootstraps an administrator, starts the
-service on loopback, exercises health, auth, server registration, one-time
-enrollment, credential rotation/revocation, restarts it against the same data
-directory, and verifies instance-ID, session, and server-management
-persistence. It does not require Docker.
+The smoke test builds the real service and agent binaries, bootstraps an
+administrator, starts the service on loopback, exercises health, auth, server
+registration, one-time enrollment, credential rotation/revocation, rate-limit
+responses, agent upload, and administrator snapshot reads, then restarts it
+against the same data directory and verifies instance-ID, session,
+server-management, and snapshot persistence. It does not require Docker.
 
 ## Containers
 
@@ -243,11 +292,14 @@ public routing belong to a trusted reverse proxy in a later phase.
 
 ```
 cmd/healthsvc/        Service entrypoint, admin bootstrap, healthcheck client
+cmd/configtwin-agent/ Push-only configuration collector
 internal/config/      Environment configuration and validation
 internal/database/    SQLite connection and embedded migrations
 internal/health/      Liveness/readiness HTTP handlers
 internal/auth/        Password hashing, administrator, sessions
 internal/servermgmt/  Server groups, registration, enrollment, credentials
+internal/snapshots/   Content-addressed snapshot storage and retrieval
+internal/ratelimit/   In-memory token buckets for unauthenticated endpoints
 internal/httpapi/     Router, JSON API, cookie and CSRF controls
 internal/storage/     Persistent directory probe and instance ID
 test/smoke/           Local end-to-end smoke test (build tag: smoke)

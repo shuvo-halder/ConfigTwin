@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Local verification for Phase 02. Requires Go; Docker is optional and not used.
+# Local verification for Phase 03. Requires Go; Docker is optional and not used.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -12,7 +12,8 @@ if [ -n "$unformatted" ]; then
 fi
 
 go vet ./...
+go build ./...
 go test ./... -count=1
 go test -tags=smoke -count=1 ./test/smoke
 
-echo "All local Phase 02 checks passed."
+echo "All local Phase 03 checks passed."

@@ -2,11 +2,13 @@
 
 ## Scope
 
-This document covers Phase 02 — Server Management: the Go service, SQLite
-schema, CLI administrator bootstrap, password authentication, sessions, server
-groups and registration, one-time enrollment, scoped server credentials,
-development container configuration, and production templates. Configuration
-collection/comparison, a UI, and credential-use endpoints do not exist yet.
+This document covers Phase 03 — Agent Channel and Configuration Collection: the
+Go service, SQLite schema, CLI administrator bootstrap, password authentication,
+sessions, server groups and registration, one-time enrollment, scoped server
+credentials, credential-authenticated agent uploads, bounded configuration
+snapshots, rate limiting, the collection agent, development container
+configuration, and production templates. Drift detection/comparison and a UI do
+not exist yet.
 
 ## Network surface
 
@@ -26,6 +28,11 @@ collection/comparison, a UI, and credential-use endpoints do not exist yet.
 | `GET/POST /api/v1/servers/{id}/credentials` | Session cookie | List metadata or issue a credential. |
 | `POST /api/v1/credentials/{id}/rotate` | Session cookie | Revoke old, issue replacement. |
 | `POST /api/v1/credentials/{id}/revoke` | Session cookie | Revoke; idempotent. |
+| `GET /api/v1/agent/whoami` | Server credential (`config:read`) | Connectivity check; returns server and scope. |
+| `POST /api/v1/agent/snapshots` | Server credential (`config:write`) | Bounded, deduplicated snapshot upload. |
+| `GET /api/v1/servers/{id}/snapshots` | Session cookie | Paginated snapshot metadata. |
+| `GET /api/v1/snapshots/{id}` | Session cookie | Snapshot and file metadata only. |
+| `GET /api/v1/snapshots/{id}/files/{path}` | Session cookie | One file's content. |
 
 Health responses are intentionally unauthenticated for orchestrators. They must
 never be exposed to the public internet:
@@ -94,6 +101,21 @@ never be exposed to the public internet:
   clients that send no `Origin` header are supported, matching the existing
   non-browser client behavior.
 
+## Rate limiting
+
+- `POST /api/v1/auth/login` and `POST /api/v1/enrollments/redeem` use in-memory
+  token buckets keyed by the transport peer address and by the lowercased
+  account or a SHA-256 prefix of the presented token.
+- Limits default to 10 requests per minute and are bounded to `1`–`1000` by
+  `LOGIN_RATE_LIMIT` and `ENROLLMENT_RATE_LIMIT`.
+- Exhausted budgets return a generic `429` with a whole-second `Retry-After`;
+  neither the account nor the token is echoed.
+- Forwarded headers are deliberately ignored because clients can spoof them.
+  Behind a reverse proxy, limits apply to the proxy address, so the proxy should
+  provide its own coarse protection if needed.
+- State is process-local and resets on restart; a multi-instance deployment
+  would need a shared limiter in a later phase.
+
 ## Server groups and registration
 
 - Group and server names are trimmed, length-bounded, and reject control
@@ -134,8 +156,34 @@ never be exposed to the public internet:
 - Revocation is idempotent. Missing credentials return `404`.
 - Credentials do not expire automatically in Phase 02; they remain valid until
   rotated or revoked.
-- No endpoint accepts a server credential yet. A later phase that consumes these
-  credentials must enforce the scope and revocation status per request.
+- Agent endpoints accept `Authorization: Bearer <secret>`, resolve it by
+  SHA-256 hash, and re-verify the hash in constant time.
+- Unknown, revoked, wrong-scope, and deleted-server credentials all return one
+  generic `401`. The presented secret is never logged or returned.
+- `POST /api/v1/agent/snapshots` requires `config:write`;
+  `GET /api/v1/agent/whoami` requires `config:read`.
+
+## Snapshot collection
+
+- The collection agent is push-only. The service never connects to registered
+  servers and never executes remote commands.
+- The agent reads only the absolute file paths supplied on its command line and
+  rejects directories, missing files, and non-regular files.
+- Request bodies are capped at 6 MiB compressed and 8 MiB decompressed. Snapshot
+  content is capped at 4 MiB total, 1 MiB per file, 2,000 files, and 1,024 bytes
+  per normalized path. Only `gzip` or identity content encoding is accepted.
+- Paths are normalized to forward slashes; control characters, empty paths, and
+  `..` segments are rejected, and duplicate normalized paths are refused.
+- Snapshot metadata and file content are readable only with an administrator
+  session. Upload and metadata responses never include file content.
+- File responses are `text/plain; charset=utf-8` for valid UTF-8 and
+  `application/octet-stream` otherwise, always with `nosniff`.
+- Content is stored as-is, deduplicated by SHA-256 in `config_blobs`, and joined
+  to snapshots through `snapshot_files`. Uploads run in one transaction.
+- Deleting a server cascades its snapshots and file rows; orphaned blobs are
+  purged best-effort at startup.
+- Snapshot content may contain passwords, private keys, and tokens. It is not
+  redacted, encrypted, or scanned in Phase 03.
 
 ## Data handled
 
@@ -146,16 +194,17 @@ never be exposed to the public internet:
   expiry, and use time.
 - SHA-256 hashes of server credentials, with server ID, scope, creation time,
   revocation time, and rotation replacement.
+- Collected configuration file paths, modes, sizes, content hashes, and the raw
+  file contents uploaded by agents. Content may include secrets.
 - A random 128-bit instance identifier in `DATA_DIR/instance-id`, mode `0440`.
 - A readiness probe writes and removes a temporary file in `DATA_DIR`.
 - The SQLite database and WAL files live in `DATA_DIR`.
-- No configuration contents, customer data, or real credentials are collected
-  in Phase 02.
+- Phase 03 does not collect comparison results, drift reports, or UI state.
 
 Version strings, instance IDs, administrator IDs, group/server IDs, and names are
 not secrets. Emails, password hashes, enrollment-token hashes, credential hashes,
-and raw enrollment/credential secrets are sensitive and must not be logged or
-committed.
+raw enrollment/credential secrets, and collected configuration content are
+sensitive and must not be logged or committed.
 
 ## Secrets and credentials
 
@@ -167,6 +216,9 @@ committed.
   test fixtures, or documentation.
 - Enrollment tokens and credential secrets are shown only once. Do not paste real
   values into tickets, logs, or shared scripts.
+- Collected configuration snapshots can contain passwords, keys, and tokens. Do
+  not download them into shared scripts or attach them to tickets, and encrypt
+  the data volume and backups.
 - Never print environment dumps, Docker configs containing credentials,
   enrollment tokens, credential secrets, or production `.env` values in logs or
   reports.
@@ -179,8 +231,8 @@ committed.
 - Schema migrations are embedded and checksummed; editing an applied migration
   fails startup instead of silently diverging.
 - The database volume contains password hashes, session hashes, enrollment-token
-  hashes, and credential hashes. Protect backups as sensitive infrastructure
-  data and encrypt them at rest.
+  hashes, credential hashes, and raw configuration snapshot content. Protect
+  backups as sensitive infrastructure data and encrypt them at rest.
 - Stop the service or take a filesystem-consistent snapshot before backing up;
   copying a live WAL database file-by-file can capture an inconsistent state.
 
@@ -209,12 +261,14 @@ run arbitrary commands from untrusted input inside it.
 | Public exposure of health/auth/server-management endpoints | Prevented by loopback default, loopback-only dev publish, no production ports, and an internal-only network. Requires operator discipline. |
 | Default or guessed administrator credentials | No default accounts; first-run admin is CLI-only and password policy is enforced. |
 | Password cracking after database theft | Salted PBKDF2-HMAC-SHA256 at 600,000 iterations; remains a residual risk if the volume is stolen. |
-| Online brute force / credential stuffing | Not mitigated by rate limiting or account lockout yet. Keep deployment private; this is required before public exposure. |
-| Enrollment-token theft or replay | 256-bit token, short bounded expiry, SHA-256 hash at rest, and atomic single use. The raw token is returned once. No redemption rate limiting yet. |
-| Enrollment-token guessing | 256-bit random tokens make guessing infeasible. No rate limiting is added, so keep the endpoint private. |
-| Credential theft | 256-bit credential, hash-only storage, explicit rotation/revocation, and no credential-use endpoint yet. A stolen credential remains valid until revoked. |
-| Scope escalation | Scopes are fixed to `config:read`/`config:write` in service validation and the schema; there is no scope-change endpoint and rotation preserves scope. |
-| Credential replay | No endpoint consumes credentials in Phase 02. A later phase must check hash, revocation, and scope on every request. |
+| Online brute force / credential stuffing | Login and enrollment redemption use per-address and per-account/token in-memory token buckets (default 10/min). Keep deployment private; account lockout and shared limiting remain future work. |
+| Enrollment-token theft or replay | 256-bit token, short bounded expiry, SHA-256 hash at rest, and atomic single use. The raw token is returned once and redemption is rate limited. |
+| Enrollment-token guessing | 256-bit random tokens make guessing infeasible; redemption is additionally rate limited. |
+| Credential theft | 256-bit credential, hash-only storage, explicit rotation/revocation, and per-request scope checks. A stolen credential remains valid until revoked; it is rate limited only indirectly by the endpoint's request bounds. |
+| Scope escalation | Scopes are fixed to `config:read`/`config:write` in service validation and the schema; uploads require `config:write` and connectivity checks require `config:read`. |
+| Credential replay | Each agent request re-checks the credential hash, revocation status, server existence, and required scope. TLS is still required on the wire; see transport interception. |
+| Snapshot content disclosure | Snapshot metadata and file content require an administrator session; agent responses never include file content. Raw content may still hold secrets and is stored unencrypted unless the volume is encrypted. |
+| Malicious or oversized uploads | Credential-authenticated, size-bounded, file-count-bounded, path-validated, and encoding-restricted; JSON decoding is strict. Rate limiting of uploads is not added in Phase 03. |
 | Unauthorized server/group changes | All management endpoints require an admin session; names and IDs are not public. |
 | Server deletion or group deletion abuse | Admin-only; deletion cascades credentials/tokens only when the operator deletes the server. |
 | User/session enumeration | Generic `401` for auth and enrollment failures. Timing can still differ at the margin. |
@@ -223,29 +277,28 @@ run arbitrary commands from untrusted input inside it.
 | SQL injection | All application queries use parameters. Migration SQL is embedded and not user-controlled. |
 | Sensitive data leakage | Lists expose metadata only; raw enrollment tokens and credential secrets appear only in creation responses. Error responses are generic. |
 | Database/volume compromise | Non-root, read-only container, private network. The volume is still readable by anyone who can access it; encrypt backups. |
-| Denial of service | Resource limits bound impact; no request rate limiting yet. Keep the service private. |
+| Denial of service | Resource limits and upload bounds cap impact; login and redemption are rate limited. Snapshot upload and other authenticated endpoints are not rate limited yet. Keep the service private. |
 | Transport interception | No TLS in the service. Production must use a TLS-terminating proxy on a private network; the proxy should preserve the original `Host` so the Origin check works. |
 | Image supply-chain tampering | Production template requires a digest; process is a deployment responsibility. |
-| Log leakage | Logs include listen address, data directory, version, instance ID, session TTL, enrollment TTL, cookie-security mode, and generic server-management failures. No emails, passwords, token hashes, credential hashes, raw tokens, or secrets. |
+| Log leakage | Logs include listen address, data directory, version, instance ID, session TTL, enrollment TTL, rate limits, cookie-security mode, and generic server-management/snapshot failures. No emails, passwords, token hashes, credential hashes, raw tokens, credential secrets, or configuration content. |
 
 ## Before any public exposure
 
 At minimum, a later phase must add:
 
-1. Authentication and enrollment-redemption rate limiting, account lockout or
-   progressive delays.
+1. Account lockout or progressive delays, and a shared rate limiter for
+   multi-instance deployments.
 2. A reviewed public network path with TLS termination and required security
    headers at the proxy.
 3. MFA, password reset, and audit logging appropriate to the deployment.
 4. Secret management that does not store credentials in images or Compose
    files.
 5. A backup and restore procedure that accounts for SQLite WAL consistency and
-   encryption at rest.
+   encryption at rest, including collected configuration content.
 6. A decision on CSRF tokens for any future browser UI.
-7. Credential expiry and per-request scope/revocation enforcement in the endpoint
-   that eventually consumes server credentials.
-8. Audit records for enrollment, credential issuance, rotation, revocation, and
-   server/group changes.
+7. Credential expiry and upload rate limiting.
+8. Audit records for enrollment, credential issuance, rotation, revocation,
+   server/group changes, and snapshot receipt.
 
 ## Reporting
 

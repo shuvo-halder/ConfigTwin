@@ -105,6 +105,22 @@ func TestServerManagementMigrationStoresOnlyHashes(t *testing.T) {
 	}
 }
 
+func TestSnapshotMigrationCascadesAndDoesNotSeedData(t *testing.T) {
+	content := repoFile(t, filepath.Join("internal", "database", "migrations", "0003_config_snapshots.sql"))
+	upper := strings.ToUpper(content)
+
+	for _, required := range []string{"ON DELETE CASCADE", "REFERENCES SERVERS(ID)"} {
+		if !strings.Contains(upper, required) {
+			t.Errorf("snapshot migration is missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"INSERT INTO", "SECRET", "TOKEN"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("snapshot migration must not contain %q", forbidden)
+		}
+	}
+}
+
 func TestDockerfileRunsAsNonRootWithHealthcheck(t *testing.T) {
 	content := repoFile(t, "Dockerfile")
 

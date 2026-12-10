@@ -1,5 +1,31 @@
 # Progress
 
+## Phase 03 status — 2026-12-10
+
+**Phase 03 — Agent Channel and Configuration Collection is implemented and
+locally verified.** Container runtime verification remains pending because no
+supported Docker runtime is available on this host.
+
+### Completed
+
+| Phase | Delivered | Verification |
+|-------|-----------|--------------|
+| 00 — Deployment foundation | Health/readiness, storage instance ID, hardened image and Compose templates, local scripts | Local checks passed; container runtime pending |
+| 01 — Core backend foundation | Embedded SQLite migrations, CLI admin bootstrap, PBKDF2 passwords, hashed sessions, cookies, Origin checks | Local checks passed; container runtime pending |
+| 02 — Server management | Groups, servers, one-time enrollment, scoped credentials, rotation/revocation | Local checks passed; container runtime pending |
+| 03 — Agent collection | Rate limiting, credential auth, migration 0003, snapshot storage/APIs, push-only agent, tests/docs | Local checks passed 2026-12-10; container runtime pending |
+
+### Pending
+
+| Item | Why it is pending |
+|------|-------------------|
+| Container runtime verification (Phases 00–03) | Docker is not available on this host; only static checks and review exist |
+| Phase 04 — Drift detection and comparison | Defined; implementation not started |
+| Phase 05 — Minimal web UI | Defined; implementation not started |
+| Phase 06 — Operational hardening | Defined; implementation not started |
+| Account lockout, shared/distributed rate limiting, TLS, audit logging, MFA/password reset, CI | Scheduled across Phases 03 and 06 |
+| Credential expiry, upload rate limiting, golden templates, broader pagination | Deferred to later phases |
+
 ## Roadmap status update — 2026-12-10
 
 **Scope:** documentation only. No application code changed; Phase 02 remains the
@@ -18,7 +44,7 @@ implemented phase. `docs/ROADMAP.md` now defines Phases 03–06.
 | Item | Why it is pending |
 |------|-------------------|
 | Container runtime verification (Phases 00–02) | Docker is not available on this host; only static checks and review exist |
-| Phase 03 — Agent channel and configuration collection | Defined; implementation not started |
+| Phase 03 — Agent channel and configuration collection | Defined in this update; implemented later on 2026-12-10 (see Phase 03 status above) |
 | Phase 04 — Drift detection and comparison | Defined; implementation not started |
 | Phase 05 — Minimal web UI | Defined; implementation not started |
 | Phase 06 — Operational hardening | Defined; implementation not started |
@@ -647,3 +673,211 @@ The smoke test also confirmed:
    acceptance criteria met.
 3. Do **not** begin a phase after Phase 02. Phase 02 verification is the
    stopping point.
+
+## Phase 03 — Agent Channel and Configuration Collection
+
+**Status:** Implementation complete; local verification passed on 2026-12-10.
+Container runtime verification remains **pending** because no supported Docker
+runtime is available in this environment.
+
+### Starting point
+
+Phases 00–02 were complete and locally verified. Health probes, the storage
+instance ID, hardened image/templates, embedded migrations, CLI administrator
+bootstrap, password authentication, sessions, cookie/CSRF controls, server
+groups, registration, one-time enrollment, and scoped credential lifecycle were
+preserved. No existing behavior was replaced.
+
+### What was implemented
+
+- Rate limiting (`internal/ratelimit` and `internal/httpapi/ratelimit.go`):
+  - process-local token buckets, no new dependency;
+  - login keyed by transport address and lowercased account; enrollment
+    redemption keyed by transport address and a SHA-256 prefix of the token;
+  - generic `429` with `Retry-After`; presented tokens/accounts are not echoed;
+  - `LOGIN_RATE_LIMIT` and `ENROLLMENT_RATE_LIMIT`, bounded `1`–`1000`,
+    default `10` per minute;
+  - forwarded headers are intentionally ignored because they are spoofable.
+- Credential authentication (`internal/servermgmt`):
+  - `AuthenticateCredential` resolves a Bearer secret by SHA-256 hash, then
+    re-verifies the hash with `crypto/subtle` constant-time comparison;
+  - unknown, revoked, wrong-scope, and deleted-server credentials all return
+    `ErrCredentialInvalid` and one generic HTTP `401`;
+  - `internal/httpapi/agent.go` adds `requireCredential(scope)` middleware and
+    `GET /api/v1/agent/whoami`;
+  - the presented secret is never logged or returned.
+- Migration `0003_config_snapshots.sql`:
+  - `config_blobs` keyed by SHA-256 with raw content, size, text/binary encoding,
+    and creation time;
+  - `config_snapshots` with server, collection/receipt times, agent version, file
+    count, total bytes, and content hash;
+  - `snapshot_files` with normalized path, blob hash, size, and mode, unique per
+    snapshot and cascading from the snapshot;
+  - cascade from `servers`, lookup indexes, STRICT tables, and no seeded rows.
+- Snapshot service (`internal/snapshots`):
+  - bounds: 6 MiB HTTP body, 8 MiB decompressed, 4 MiB total content, 1 MiB per
+    file, 2,000 files, and 1,024-byte normalized paths;
+  - rejects empty paths, control characters, `..` segments, duplicate normalized
+    paths, out-of-range collection times, and oversized fields before writing;
+  - transactional upload with content-addressed deduplication and an ordered
+    snapshot content hash;
+  - paginated metadata listing, snapshot/file metadata, single-file content, and
+    best-effort orphan-blob purge at startup.
+- HTTP API:
+  - `POST /api/v1/agent/snapshots` (`config:write`) accepts identity or `gzip`
+    JSON bodies and returns metadata only;
+  - `GET /api/v1/servers/{id}/snapshots`, `GET /api/v1/snapshots/{id}`, and
+    `GET /api/v1/snapshots/{id}/files/{path...}` require an admin session;
+  - file responses use `text/plain; charset=utf-8` for UTF-8 and
+    `application/octet-stream` otherwise, with existing security headers
+    (including `nosniff`).
+- Collection agent (`cmd/configtwin-agent`):
+  - flags for server URL, credential (or `CONFIGTWIN_CREDENTIAL`), allowlisted
+    absolute paths, interval, `-once`, timeout, and version;
+  - reads only the listed regular files, enforces the same size limits, gzips
+    the JSON payload, and sends `Authorization: Bearer`;
+  - supports single-shot and interval modes with SIGINT/SIGTERM shutdown;
+  - never prints the credential and exits non-zero on errors.
+- Service wiring:
+  - snapshot service construction, startup orphan-blob purge, and rate-limit
+    fields in startup logs.
+- Tests:
+  - token-bucket limits, refill, key isolation, clamping, and anonymous keys;
+  - login/redemption `429`, `Retry-After`, and secret non-leakage;
+  - credential authorization matrix, hash constant-time re-verification, revoked
+    and deleted-server rejection, and wrong-scope `401`;
+  - migration/schema version `3`, new-table expectations, and static no-seed /
+    cascade checks for migration 0003;
+  - upload validation, deduplication, pagination, cascade, orphan purge, and
+    rollback-style no-write assertions for invalid uploads;
+  - gzip upload, unsupported encoding, oversized file, malformed body,
+    cross-origin rejection, admin/agent route separation, and content
+    non-leakage;
+  - agent path validation, gzip upload, environment credential, failure exits,
+    configuration errors, and version output;
+  - smoke test now builds both binaries and exercises enroll → agent upload →
+    admin metadata/file read → restart persistence.
+
+### Changed files
+
+| File | Change |
+|------|--------|
+| `internal/ratelimit/ratelimit.go`, `_test.go` | New in-memory token-bucket limiter. |
+| `internal/config/config.go`, `config_test.go` | Bounded `LOGIN_RATE_LIMIT` / `ENROLLMENT_RATE_LIMIT`; defaults and invalid-value tests. |
+| `internal/httpapi/ratelimit.go`, `ratelimit_test.go` | Per-address/account/token keys, generic `429`, `Retry-After`; HTTP tests. |
+| `internal/httpapi/httpapi.go` | Rate-limiter wiring, snapshot service, agent/admin routes. |
+| `internal/httpapi/agent.go`, `agent_test.go` | Bearer credential middleware, whoami handler, authorization tests. |
+| `internal/servermgmt/service.go`, `service_test.go` | `AuthenticateCredential`, `ErrCredentialInvalid`, constant-time hash check, matrix tests. |
+| `internal/database/migrations/0003_config_snapshots.sql` | New blob/snapshot/file schema. |
+| `internal/database/database_test.go`, `migrate_test.go` | Schema version 3, new tables, `[1 2 3]` migration list. |
+| `internal/snapshots/service.go`, `service_test.go` | New snapshot storage service and tests. |
+| `internal/httpapi/snapshots.go`, `snapshots_test.go` | Agent upload and admin read handlers, bounds/encoding tests. |
+| `internal/httpapi/httpapi_test.go` | Fixture now constructs the snapshot service and rate limits. |
+| `cmd/configtwin-agent/main.go`, `main_test.go` | New push-only collection agent and tests. |
+| `cmd/healthsvc/main.go` | Snapshot service wiring, orphan-blob purge, startup rate-limit fields. |
+| `test/smoke/smoke_test.go` | Builds the agent and verifies upload, admin reads, and restart persistence. |
+| `test/deploy/static_test.go` | Migration 0003 no-seed/cascade checks. |
+| `scripts/verify.ps1`, `scripts/verify.sh` | Phase 03 labels and `go build ./...`. |
+| `AGENTS.md`, `README.md`, `docs/ROADMAP.md`, `docs/SECURITY.md` | Phase 03 scope, endpoints, configuration, invariants, data, and threat model. |
+| `docs/PROGRESS.md` | This record. |
+
+### Verification commands and results
+
+Run from the repository root on Windows with Go 1.25.1.
+
+| Command | Result |
+|---------|--------|
+| `gofmt -l cmd internal test` | **Pass** — no output. |
+| `go vet ./...` | **Pass** — no output. |
+| `go build ./...` | **Pass** — no output. |
+| `go test ./... -count=1` | **Pass** — 12 packages (2026-12-10): `cmd/configtwin-agent` 4.208s, `cmd/healthsvc` 17.821s, `internal/auth` 6.743s, `internal/config` 2.042s, `internal/database` 4.552s, `internal/health` 3.259s, `internal/httpapi` 3.719s, `internal/ratelimit` 3.192s, `internal/servermgmt` 5.145s, `internal/snapshots` 5.720s, `internal/storage` 2.413s, `test/deploy` 2.285s. |
+| `go test -tags=smoke -count=1 ./test/smoke` | **Pass** — 41.472s (2026-12-10), including both binary builds, enrollment, agent upload, admin metadata/file read, and restart persistence. |
+| `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1` | **Pass** — all local Phase 03 checks passed; the included smoke run took 38.053s. |
+| `go build ./cmd/healthsvc` / `go build ./cmd/configtwin-agent` | **Pass** — covered by `go build ./...`. |
+| `docker --version` / `docker compose version` | **Not run** — `docker` is not installed/available. |
+
+The smoke test also confirmed:
+
+- Existing health, readiness, bootstrap, login/session/logout, group/server,
+  enrollment, rotation/revocation, and `404`/`405` behavior still work.
+- A write-scope enrollment token can be redeemed and used by the agent binary.
+- The agent collects only the supplied file, uploads gzip JSON, and does not
+  echo its credential.
+- An administrator can list snapshots, read metadata, and fetch file content;
+  responses do not include content in metadata or the credential in lists.
+- A `config:write` credential is rejected by the read-scoped `whoami` route.
+- Snapshots survive a service restart against the same data directory.
+- The session, instance ID, and Phase 02 state still survive the restart.
+
+### Acceptance criteria status
+
+| # | Criterion | Status |
+|---|-----------|--------|
+| 1 | `go build ./cmd/healthsvc` and `go build ./cmd/configtwin-agent` succeed | **Met** — `go build ./...` passes. |
+| 2 | `go vet ./...` clean and all Go files formatted | **Met** — verified. |
+| 3 | `go test ./... -count=1` and the smoke test pass | **Met** — 12 packages and the smoke test pass. |
+| 4 | Login and redemption rate limited with generic failures | **Met** — config, limiter, and HTTP tests. |
+| 5 | `config:write` uploads, `config:read` cannot; revoked/deleted-server rejected | **Met** — service and HTTP authorization tests. |
+| 6 | Transactional, deduplicated snapshots; server-deletion cascade | **Met** — snapshots service tests. |
+| 7 | Content/secrets absent from logs, lists, and errors; content admin-only | **Met** — HTTP/smoke tests and review. |
+| 8 | Agent pushes only allowlisted files and never echoes its credential | **Met** — agent and smoke tests. |
+| 9 | PROGRESS.md records actual commands, results, files, and issues | **Met** — this document. |
+
+### Unresolved issues
+
+1. **Container runtime verification is still pending.** Docker is unavailable,
+   so the image build, Compose startup, in-container migration 0003, agent
+   upload against the volume, and production template validation were not
+   executed. Static tests and review only.
+2. **Snapshot content is stored as-is and unencrypted.** It may contain
+   passwords, keys, and tokens. The data volume and backups must be encrypted;
+   redaction and client-side encryption are out of scope.
+3. **Rate-limit state is process-local.** Limits reset on restart and are keyed
+   by the transport peer, not `X-Forwarded-For` (which is spoofable). Behind a
+   proxy, limits apply to the proxy address, and multi-instance deployments need
+   a shared limiter.
+4. **Agent upload and admin snapshot reads are not rate limited.** They are
+   authenticated and size-bounded, but a valid credential can still generate
+   load.
+5. **Orphan blobs are only purged best-effort at startup.** Blobs orphaned by
+   server deletion remain until the next restart.
+6. **No credential expiry and no audit logging.** Credentials remain valid until
+   rotated or revoked; enrollment, issuance, rotation, revocation, and snapshot
+   receipt are not audited.
+7. **Path normalization is textual.** It converts separators, rejects control
+   characters and `..`, but does not resolve symlinks or canonicalize host
+   case. The allowlist is operator-controlled, so this is acceptable for Phase
+   03 but should be revisited before any untrusted agent configuration.
+8. **Smoke-test wall time varies** because it performs real PBKDF2 work and
+   multiple process builds; CI timeouts should allow several minutes.
+9. **No CI pipeline.** Local scripts pass, but automated enforcement is out of
+   scope.
+
+### Deviations and notes
+
+- Rate limiting was added before exposing credential-authenticated endpoints, as
+  required by the roadmap.
+- Credential lookup uses the indexed SHA-256 hash and additionally performs a
+  constant-time comparison of the stored and presented hashes.
+- Snapshot upload accepts identity or `gzip`; the provided agent always sends
+  gzip.
+- File content is served as UTF-8 text when valid and as binary otherwise,
+  rather than assuming all collected files are text.
+- Blobs are content-addressed, so identical files across snapshots share one
+  stored copy. Snapshot metadata still records one row per file.
+- No production infrastructure was modified, and no real credentials,
+  enrollment tokens, or configuration content were requested, generated, or
+  committed.
+
+### Next steps
+
+1. When Docker is available, run and record:
+   - `docker build -t configtwin/health:dev .`
+   - `docker compose config`
+   - `docker compose up -d --build`
+   - enrollment, agent upload, and admin snapshot reads against the volume
+   - `docker compose -f deploy/production/compose.prod.template.yaml --env-file deploy/production/.env config`
+2. Resolve any issues those commands reveal before declaring container
+   acceptance criteria met.
+3. Phase 04 (drift detection and comparison) starts only under a later explicit
+   instruction.

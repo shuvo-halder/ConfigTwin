@@ -68,9 +68,9 @@ type Snapshot struct {
 
 // FileInput is one file in an upload.
 type FileInput struct {
-	Path    string
-	Content []byte
-	Mode    string
+	Path    string `json:"path"`
+	Content []byte `json:"content"`
+	Mode    string `json:"mode"`
 }
 
 // Upload is a complete snapshot submission.

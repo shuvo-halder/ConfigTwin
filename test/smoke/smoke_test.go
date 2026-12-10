@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,16 @@ func TestLocalHealthService(t *testing.T) {
 	build.Dir = root
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, output)
+	}
+
+	agentBinary := filepath.Join(t.TempDir(), "configtwin-agent")
+	if runtime.GOOS == "windows" {
+		agentBinary += ".exe"
+	}
+	agentBuild := exec.Command("go", "build", "-trimpath", "-o", agentBinary, "./cmd/configtwin-agent")
+	agentBuild.Dir = root
+	if output, err := agentBuild.CombinedOutput(); err != nil {
+		t.Fatalf("agent build failed: %v\n%s", err, output)
 	}
 
 	port := freePort(t)
@@ -248,6 +259,138 @@ func TestLocalHealthService(t *testing.T) {
 		t.Fatalf("revoke credential status = %d, want 204: %s", status, body)
 	}
 
+	// Phase 03: a write-scoped credential collects allowlisted files through the
+	// agent binary, and an administrator reads the resulting snapshot.
+	status, _, writeEnrollmentBody := postJSON(t, authClient, baseURL+"/api/v1/servers/"+server.ID+"/enrollment-tokens", map[string]string{
+		"scope": "config:write",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create write enrollment token status = %d, want 201: %s", status, writeEnrollmentBody)
+	}
+	var writeEnrollment struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(writeEnrollmentBody, &writeEnrollment); err != nil {
+		t.Fatal(err)
+	}
+	if writeEnrollment.Token == "" {
+		t.Fatalf("create write enrollment token response = %s", writeEnrollmentBody)
+	}
+
+	status, _, writeRedeemBody := postJSON(t, client, baseURL+"/api/v1/enrollments/redeem", map[string]string{
+		"token": writeEnrollment.Token,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("redeem write enrollment status = %d, want 201: %s", status, writeRedeemBody)
+	}
+	var writeRedemption struct {
+		Credential struct {
+			Scope string `json:"scope"`
+		} `json:"credential"`
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(writeRedeemBody, &writeRedemption); err != nil {
+		t.Fatal(err)
+	}
+	if writeRedemption.Credential.Scope != "config:write" || writeRedemption.Secret == "" {
+		t.Fatalf("write redemption response = %s", writeRedeemBody)
+	}
+
+	configFile := filepath.Join(t.TempDir(), "app.conf")
+	const configContent = "enabled=true\n"
+	if err := os.WriteFile(configFile, []byte(configContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	agent := exec.Command(agentBinary,
+		"-server", baseURL,
+		"-credential", writeRedemption.Secret,
+		"-paths", configFile,
+		"-once",
+	)
+	agentOutput, err := agent.CombinedOutput()
+	if err != nil {
+		t.Fatalf("agent collection failed: %v\n%s", err, agentOutput)
+	}
+	if bytes.Contains(agentOutput, []byte(writeRedemption.Secret)) {
+		t.Fatal("agent output exposed the credential secret")
+	}
+
+	status, body := getRaw(t, authClient, baseURL+"/api/v1/servers/"+server.ID+"/snapshots")
+	if status != http.StatusOK {
+		t.Fatalf("list snapshots status = %d, want 200: %s", status, body)
+	}
+	var snapshotList struct {
+		Snapshots []struct {
+			ID        string `json:"id"`
+			ServerID  string `json:"server_id"`
+			FileCount int    `json:"file_count"`
+		} `json:"snapshots"`
+	}
+	if strings.Contains(string(body), writeRedemption.Secret) {
+		t.Fatal("snapshot list exposed the credential secret")
+	}
+	if err := json.Unmarshal(body, &snapshotList); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshotList.Snapshots) != 1 {
+		t.Fatalf("snapshot list = %s, want exactly one snapshot", body)
+	}
+	snapshot := snapshotList.Snapshots[0]
+	if snapshot.ID == "" || snapshot.ServerID != server.ID || snapshot.FileCount != 1 {
+		t.Fatalf("snapshot list entry = %+v", snapshot)
+	}
+
+	status, body = getRaw(t, authClient, baseURL+"/api/v1/snapshots/"+snapshot.ID)
+	if status != http.StatusOK {
+		t.Fatalf("get snapshot status = %d, want 200: %s", status, body)
+	}
+	if bytes.Contains(body, []byte(configContent)) {
+		t.Fatal("snapshot metadata response included file content")
+	}
+	var snapshotDetail struct {
+		Snapshot struct {
+			ID          string `json:"id"`
+			ContentHash string `json:"content_hash"`
+		} `json:"snapshot"`
+		Files []struct {
+			Path string `json:"path"`
+			Size int64  `json:"size"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(body, &snapshotDetail); err != nil {
+		t.Fatal(err)
+	}
+	if snapshotDetail.Snapshot.ID != snapshot.ID || snapshotDetail.Snapshot.ContentHash == "" {
+		t.Fatalf("snapshot detail = %s", body)
+	}
+	if len(snapshotDetail.Files) != 1 || snapshotDetail.Files[0].Size != int64(len(configContent)) {
+		t.Fatalf("snapshot files = %+v", snapshotDetail.Files)
+	}
+
+	status, fileBody := getRaw(t, authClient, baseURL+"/api/v1/snapshots/"+snapshot.ID+"/files/"+url.PathEscape(snapshotDetail.Files[0].Path))
+	if status != http.StatusOK {
+		t.Fatalf("get snapshot file status = %d, want 200: %s", status, fileBody)
+	}
+	if string(fileBody) != configContent {
+		t.Fatalf("snapshot file content = %q, want %q", fileBody, configContent)
+	}
+
+	// The agent credential is scoped to writes only.
+	response, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/agent/whoami", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Header.Set("Authorization", "Bearer "+writeRedemption.Secret)
+	writeResponse, err := client.Do(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeResponse.Body.Close()
+	if writeResponse.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("read-only whoami with write scope status = %d, want 401", writeResponse.StatusCode)
+	}
+
 	// The unauthenticated endpoints must work without credentials. They are
 	// kept private by binding to loopback / Docker private networks instead.
 	stopService(first)
@@ -263,6 +406,23 @@ func TestLocalHealthService(t *testing.T) {
 	// Sessions are database-backed, so they survive a service restart.
 	if status, _, body := getJSON(t, authClient, baseURL+"/api/v1/auth/session"); status != http.StatusOK {
 		t.Fatalf("session after restart status = %d, want 200: %v\nlogs:\n%s", status, body, secondLogs)
+	}
+
+	// Phase 03 snapshots are database-backed and survive the restart too.
+	status, body = getRaw(t, authClient, baseURL+"/api/v1/servers/"+server.ID+"/snapshots")
+	if status != http.StatusOK {
+		t.Fatalf("snapshots after restart status = %d, want 200: %s", status, body)
+	}
+	var restartedSnapshots struct {
+		Snapshots []struct {
+			ID string `json:"id"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(body, &restartedSnapshots); err != nil {
+		t.Fatal(err)
+	}
+	if len(restartedSnapshots.Snapshots) != 1 || restartedSnapshots.Snapshots[0].ID != snapshot.ID {
+		t.Fatalf("snapshots after restart = %s", body)
 	}
 
 	// Phase 02 state is also database-backed and must survive the restart.
@@ -426,6 +586,22 @@ func getJSON(t *testing.T, client *http.Client, url string) (int, http.Header, m
 		}
 	}
 	return response.StatusCode, response.Header, payload
+}
+
+func getRaw(t *testing.T, client *http.Client, url string) (int, []byte) {
+	t.Helper()
+
+	response, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		t.Fatalf("read %s: %v", url, err)
+	}
+	return response.StatusCode, body
 }
 
 func assertNotFound(t *testing.T, client *http.Client, url string) {

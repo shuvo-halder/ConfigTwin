@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -662,6 +663,7 @@ func (s *Service) AuthenticateCredential(ctx context.Context, rawSecret, require
 
 	var (
 		identity             CredentialIdentity
+		credentialHash       string
 		credentialCreatedAt  int64
 		credentialRevokedAt  sql.NullInt64
 		credentialReplacedBy sql.NullString
@@ -669,20 +671,22 @@ func (s *Service) AuthenticateCredential(ctx context.Context, rawSecret, require
 		serverCreatedAt      int64
 		serverUpdatedAt      int64
 	)
+	presentedHash := hashToken(secret)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
-			c.id, c.server_id, c.scope, c.created_at, c.revoked_at, c.replaced_by,
+			c.id, c.server_id, c.scope, c.created_at, c.revoked_at, c.replaced_by, c.credential_hash,
 			s.id, s.name, s.group_id, s.description, s.created_at, s.updated_at
 		FROM server_credentials c
 		JOIN servers s ON s.id = c.server_id
 		WHERE c.credential_hash = ?
-	`, hashToken(secret)).Scan(
+	`, presentedHash).Scan(
 		&identity.Credential.ID,
 		&identity.Credential.ServerID,
 		&identity.Credential.Scope,
 		&credentialCreatedAt,
 		&credentialRevokedAt,
 		&credentialReplacedBy,
+		&credentialHash,
 		&identity.Server.ID,
 		&identity.Server.Name,
 		&serverGroupID,
@@ -697,6 +701,11 @@ func (s *Service) AuthenticateCredential(ctx context.Context, rawSecret, require
 		return CredentialIdentity{}, fmt.Errorf("servermgmt: authenticate credential: %w", err)
 	}
 
+	// Lookup uses the indexed hash; re-verify in constant time so a compromised
+	// or colliding index path cannot authenticate a different secret.
+	if subtle.ConstantTimeCompare([]byte(credentialHash), []byte(presentedHash)) != 1 {
+		return CredentialIdentity{}, ErrCredentialInvalid
+	}
 	if credentialRevokedAt.Valid || identity.Credential.Scope != scope {
 		return CredentialIdentity{}, ErrCredentialInvalid
 	}
